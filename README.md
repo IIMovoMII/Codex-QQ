@@ -2,13 +2,12 @@
 
 # Codex-QQ
 
-### 电脑负责跑任务，QQ 负责接消息、下指令。
+### 在手机 QQ 收到 Codex 提醒，引用消息继续原对话。
 
-把正在使用的 **Codex Desktop** 接到手机 QQ。<br>
-任务完成、出错、需要你决定时收到提醒；引用一条消息，就能回到对应对话。
+Windows 助手在托盘监听 **Codex Desktop**。任务完成、出错或需要你决定时，它会发消息到指定 QQ 会话。
 
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)](docs/install.md)
-[![桌面应用](https://img.shields.io/badge/桌面应用-1.0.3-0078D4)](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.0.3)
+[![桌面应用](https://img.shields.io/badge/桌面应用-1.1.0-0078D4)](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.0)
 [![检查](https://github.com/IIMovoMII/Codex-QQ/actions/workflows/check.yml/badge.svg)](https://github.com/IIMovoMII/Codex-QQ/actions/workflows/check.yml)
 [![配套网关](https://img.shields.io/github/v/release/IIMovoMII/Codex-QQ?filter=v%2A&label=配套网关)](https://github.com/IIMovoMII/Codex-QQ/releases)
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -69,9 +68,13 @@
 
 ### 桌面应用
 
-新版提供中文安装器、首次配置向导、状态概览、QQ 与 Codex 连接、通知记录、设置、更新及诊断页面。安装包内置 Python 和配套网关，使用 Windows WebView2；日常运行无需 Node、开发服务器或单独安装 Python。
+**1.1.0** 的概览分别显示任务提醒和引用回复是否可用。点“待核对”排查未收到的通知，打开“QQ 指令”查看六种场景下要引用哪条消息、发什么内容。[查看操作手册](docs/usage.md)
 
-1.0.2 及更早版本请下载新版 EXE 覆盖安装一次。升级保留原绑定和数据，后续版本可在应用内更新。[下载 1.0.3 中文安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.0.3/CodexQQ-Setup-1.0.3-windows-x64.exe) · [发行说明与校验文件](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.0.3) · [安装指南](docs/install.md) · [桌面开发说明](desktop-app/README.md)
+安装包内置 Python 和配套网关，使用 Windows WebView2；日常运行无需 Node、开发服务器或单独安装 Python。
+
+1.0.3 用户可在“更新”页升级。1.0.2 及更早版本请退出托盘中的 QQ 助手，再用新版 EXE 覆盖安装一次。升级保留已有绑定和数据。新版的更新入口在“设置 → 更新”。
+
+[下载 1.1.0 中文安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.0/CodexQQ-Setup-1.1.0-windows-x64.exe) · [发行说明与校验文件](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.0) · [安装指南](docs/install.md) · [桌面开发说明](desktop-app/README.md)
 
 ### 一句话安装
 
@@ -99,7 +102,7 @@
   → 引用选定回执，发送「检查一下登录页面」
 ~~~
 
-空闲或暂停后普通正文会开始新一轮；任务运行中，普通正文会加入 Codex Desktop 的可见待发送队列，并返回队列编号。想马上给当前任务补充要求，用「引导 内容」。每次都引用对应对话，多个项目也不串线。
+每条消息都要引用目标对话。对话空闲时，普通正文会开始新一轮。任务仍在运行时，正文会加入 Codex 的待发送队列。收到队列编号后，可引用回执发「状态」查询进度。新版 Codex 的暂停、续接已暂停对话、即时引导和删除排队项请在电脑上操作。
 
 ### 手机里的帮助
 
@@ -117,7 +120,7 @@
 - 当前实现针对 **Windows 的本地 Codex 对话和 QQ 官方机器人**。首次绑定仍走私聊；群聊可在绑定完成后按“群 OpenID/成员 OpenID”逐条授权，默认不开放整群，也不是 ChatGPT 云端聊天控制器或飞书通道。
 - Codex 未启动或连接失败时，新控制指令直接作废，不会在下次开机突然补执行。已经受理的任务、已有原生排队消息与结果通知分别处理。
 - 可在已有项目或无项目下新建对话；暂不支持创建新项目。分支只支持最近完成位置，不能指定任意历史消息。
-- 不提供历史消息编辑、归档/恢复或排队消息编辑。忙时普通正文通过 Codex 原生队列追加，不改写 Desktop 的整份可见队列；已有队列卡片的「引导」会先删除所选的可见排队项，再把相同正文发给当前运行任务，这是两个原生操作。队列展示可能不含服务端记录。
+- 不提供历史消息编辑、归档恢复或排队消息编辑。QQ 只展示本机能核实的队列记录，提交结果未确认时请先检查电脑，避免重复执行。
 - 使用 Desktop 的本地接口，**不绑定安装版本号，也不能保证未来所有版本都兼容**。某项接口不兼容时拒绝该操作，不冒险改历史。
 - 项目来自个人连续使用，通知和多项控制有实机使用记录；问题/审批等部分路径仍主要由自动测试覆盖。不是跨设备全面验收或企业级可用性承诺。
 

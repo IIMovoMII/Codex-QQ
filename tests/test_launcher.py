@@ -68,6 +68,24 @@ class _StopKernel:
 
 
 class CCConnectLifecycleTests(unittest.TestCase):
+    def test_gateway_can_finish_qq_handshake_after_six_seconds(self):
+        process = Mock()
+        process.poll.return_value = None
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "cc-connect.log"
+            log.touch()
+            elapsed = 0.0
+
+            def advance(seconds):
+                nonlocal elapsed
+                elapsed += seconds
+                if elapsed >= 6:
+                    log.write_text('level=INFO msg="api server started"\n', encoding="utf-8")
+
+            with patch.object(launcher.time, "monotonic", lambda: elapsed), \
+                 patch.object(launcher.time, "sleep", advance):
+                self.assertEqual(launcher._wait_for_cc_connect_api(process, log, start_offset=0), "ready")
+
     def _stop_with_kernel(self, kernel, state):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

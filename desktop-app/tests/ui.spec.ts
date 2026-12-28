@@ -71,11 +71,13 @@ test('mobile layouts stay within the viewport across primary pages', async ({ pa
 
   for (const [navigation, heading] of [
     ['概览', '概览'],
-    ['QQ 机器人', 'QQ 机器人'],
+    ['QQ 指令', 'QQ 指令'],
+    ['连接与授权', '连接与授权'],
     ['Codex 连接', 'Codex 连接'],
+    ['QQ 机器人', 'QQ 机器人'],
     ['通知记录', '通知记录'],
     ['设置', '设置'],
-    ['更新', '更新'],
+    ['更新', '设置'],
     ['帮助与诊断', '帮助与诊断'],
   ]) {
     await page.getByRole('button', { name: navigation, exact: true }).click();
@@ -123,9 +125,9 @@ test('unconfigured preview opens the binding wizard', async ({ page }, testInfo)
   await page.setViewportSize({ width: 1518, height: 1032 });
   await page.goto('/?scenario=unconfigured');
   await page.screenshot({ path: testInfo.outputPath('setup-desktop.png') });
-  await expect(page.getByRole('heading', { name: '让 Codex 与你保持连接' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '用 QQ 收提醒、接着做任务' })).toBeVisible();
   await expect(page.locator('.progress-steps')).toContainText('准备');
-  await expect(page.getByText('Windows 桌面应用', { exact: true })).toBeVisible();
+  await expect(page.getByText('私聊机器人，绑定自己的 QQ', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '检查并准备' }).click();
   await expect(page.getByRole('heading', { name: '准备你的 QQ 机器人' })).toBeVisible();
   await expect(page.getByText('AppSecret 是机器人密钥', { exact: false })).toBeVisible();

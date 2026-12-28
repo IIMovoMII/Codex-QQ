@@ -121,7 +121,8 @@ test('failed native connection refresh removes stale readiness and retains confi
   await page.getByRole('button', { name: '重新检查', exact: true }).click();
   await expect(page.getByRole('heading', { name: '状态待核对', exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: '已就绪', exact: true })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Codex 已连接', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Codex 连接', exact: true })).toContainText('待核对');
+  await expect(page.getByRole('button', { name: 'QQ 机器人', exact: true })).toContainText('待核对');
   await page.getByRole('button', { name: 'QQ 机器人', exact: true }).click();
   await expect(page.getByText('987654321', { exact: true })).toBeVisible();
   await expect(page.getByText('•••• TST9', { exact: false })).toBeVisible();
@@ -201,5 +202,79 @@ for (const known of [true, false]) {
     }
     await expect(page.getByRole('button', { name: '下载更新', exact: true })).toHaveCount(0);
     expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__updateChecks)).toBe(1);
+  });
+}
+
+for (const mode of ['accepted', 'unknown', 'unreadable', 'diagnostics'] as const) {
+  test(`read back the scoped receipt and fail closed on missing evidence (${mode})`, async ({ page }) => {
+    await page.addInitScript(mode => {
+      const snapshot = {
+        revision: 1, observedAt: new Date().toISOString(), runtime: 'ready', codex: 'ready',
+        qq: 'ready', qqApi: 'ready', configured: true, appId: '987654321', identity: '•••• TST9',
+        sandbox: true, hooks: 'ready', startup: true, startupEnabled: true, startupConfiguredVerified: true,
+        startupVerified: true, receivedByUser: mode === 'unknown', testSubmitted: mode === 'unknown',
+      };
+      const globals = window as unknown as Record<string, unknown>;
+      const calls: string[] = [];
+      globals.testCalls = calls;
+      globals.__TAURI_INTERNALS__ = {
+        transformCallback: () => 1,
+        invoke: async (command: string, args: { request?: { command: string; params: {received?: boolean}; requestId: string } }) => {
+          if (command === 'app_snapshot') return { snapshot: { ...snapshot }, preferences: { version: 1, checkUpdates: false } };
+          if (command.startsWith('plugin:event|')) return 1;
+          const req = args?.request;
+          if (!req) throw new Error('unexpected');
+          const reply = (data: object) => ({ operationId: req.requestId, status: 'confirmed', preview: false, data });
+          if (req.command === 'get_setup_state') return reply({ setup: { phase: 'configured', step: 8, ready: true } });
+          if (req.command === 'list_notifications') return reply({ deliveries: [], total: 0 });
+          calls.push(req.command);
+          if (req.command === 'run_checks') return reply({});
+          if (req.command === 'send_test_message') {
+            if (mode === 'unknown') return { ...reply({}), status: 'unknown' };
+            snapshot.testSubmitted = true;
+            snapshot.receivedByUser = false;
+            return reply({ testMessage: { accepted: true } });
+          }
+          if (req.command === 'get_snapshot') return mode === 'unreadable' ? reply({}) : reply({ snapshot: { ...snapshot } });
+          if (req.command === 'record_user_confirmation' && req.params.received === true) {
+            snapshot.receivedByUser = true;
+            return reply({ snapshot: { ...snapshot } });
+          }
+          throw new Error('unexpected call');
+        },
+      };
+    }, mode);
+    await page.goto('/#/qq');
+    const calls = () => page.evaluate(() => (window as unknown as { testCalls: string[] }).testCalls);
+    const confirm = page.getByRole('button', { name: '我已在手机收到' });
+    const received = page.getByText('手机实收已确认', { exact: true });
+    await expect(page.getByText('987654321', { exact: true })).toBeVisible();
+    if (mode === 'diagnostics') {
+      await page.getByRole('button', { name: '帮助与诊断' }).click();
+      await page.getByRole('button', { name: '运行检查' }).click();
+      await expect(page.getByRole('alert')).toBeVisible();
+      await expect(page.locator('.diagnostic-list')).not.toContainText('通道在线');
+      await page.getByRole('button', { name: '概览', exact: true }).click();
+      await expect(page.getByRole('heading', { name: '状态待核对' })).toBeVisible();
+      expect(await calls()).toEqual(['run_checks']);
+      return;
+    }
+    await page.getByRole('button', { name: '发送测试消息…' }).click();
+    expect(await calls()).toEqual([]);
+    await page.getByRole('dialog').getByRole('button', { name: '发送测试消息' }).click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(received).toHaveCount(0);
+    expect(await calls()).toEqual(mode === 'unknown' ? ['send_test_message'] : ['send_test_message', 'get_snapshot']);
+    if (mode !== 'accepted') {
+      await expect(page.getByText('测试结果待核对', { exact: true })).toBeVisible();
+      await expect(confirm).toHaveCount(0);
+      return;
+    }
+    await confirm.click();
+    await expect(received).toBeVisible();
+    expect(await calls()).toEqual(['send_test_message', 'get_snapshot', 'record_user_confirmation']);
+    await page.getByRole('button', { name: '设置', exact: true }).click();
+    await expect(page.getByText('已验证登录', { exact: true })).toBeVisible();
+    await expect(page.getByText(/待登录验证|登录效果待验证/)).toHaveCount(0);
   });
 }

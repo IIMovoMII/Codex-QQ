@@ -1,5 +1,5 @@
-export type Page = 'overview' | 'qq' | 'codex' | 'notifications' | 'settings' | 'updates' | 'help' | 'setup' | 'recovery' | 'gallery';
-export type Scenario = 'ready' | 'offline' | 'stopped' | 'unknown' | 'empty' | 'unconfigured';
+export type Page = 'commands' | 'overview' | 'qq' | 'codex' | 'notifications' | 'settings' | 'updates' | 'help' | 'setup' | 'recovery' | 'gallery';
+export type Scenario = 'limited' | 'verified' | 'ready' | 'offline' | 'stopped' | 'unknown' | 'empty' | 'unconfigured';
 export type Theme = 'light' | 'dark' | 'system';
 export type Tone = 'success' | 'warning' | 'danger' | 'info' | 'neutral';
 export type DeliveryState = 'sent' | 'pending' | 'unknown' | 'failed' | 'terminated';

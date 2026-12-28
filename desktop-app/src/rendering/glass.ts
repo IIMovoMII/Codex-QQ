@@ -71,6 +71,6 @@ export function glassRenderer(canvas: HTMLCanvasElement, dark: boolean) {
     parent.removeEventListener('pointermove', move); document.removeEventListener('visibilitychange', schedule);
     canvas.removeEventListener('webglcontextlost', lost); canvas.removeEventListener('webglcontextrestored', restored);
     gl.deleteBuffer(buffer); gl.deleteProgram(program); gl.deleteShader(vs); gl.deleteShader(fs);
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    // Theme changes reuse this canvas. Losing its context would disable subsequent renders.
   };
 }

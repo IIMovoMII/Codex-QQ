@@ -552,7 +552,7 @@ def _wait_for_cc_connect_api(
     log_path: Path,
     *,
     start_offset: int,
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float = 15.0,
 ) -> str:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:

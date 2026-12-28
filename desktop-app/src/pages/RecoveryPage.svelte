@@ -4,7 +4,7 @@
   import Icon from '../components/Icon.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import Pill from '../components/Pill.svelte';
-  let { onopen }: { onopen: (page: 'overview' | 'help') => void } = $props();
+  let { onopen }: { onopen: (page: 'overview' | 'help', sub?: string) => void } = $props();
   let phase = $state('idle');
   let busy = $state(false);
   async function migrate() {
@@ -30,10 +30,24 @@
     </div>
   </section>
   <section class="page-section note-banner"><Icon name="shield" size={18}/><span>{phase === 'preview' ? '浏览器预览没有修改本机设置或启动服务。' : '迁移会短暂停止 QQ 助手以安全切换运行路径；Codex Desktop 与其他配置不变，并在确认回读后启动新助手。'}</span></section>
-  {#if phase === 'unknown'}<div class="error-banner" role="alert"><Icon name="warning" size={18}/>{app.error || '当前无法确认迁移状态。请保留现有安装与配置并查看诊断。'}<Button variant="ghost" onclick={() => onopen('help')}>查看诊断</Button></div>{/if}
+  {#if phase === 'unknown'}<div class="error-banner" role="alert"><Icon name="warning" size={18}/>{app.error || '当前无法确认迁移状态。请保留现有安装与配置并查看诊断。'}<Button variant="ghost" onclick={() => onopen('help', 'diagnostics')}>查看诊断</Button></div>{/if}
 </div>
 
 <style>
-  .recovery-hero { display:grid;grid-template-columns:72px minmax(0,1fr) auto;align-items:center;gap:16px;padding:18px 21px;border-radius:18px; }.recovery-hero .setup-icon { width:58px;height:58px;margin:0;border-radius:17px; }.recovery-hero h2 { font-size:16px; }.recovery-hero p { margin-top:4px;line-height:1.7; }.migration-list { padding:4px 17px;border-radius:16px; }.migration-row { display:grid;grid-template-columns:32px minmax(130px,1.1fr) minmax(105px,.8fr) 16px minmax(150px,1.1fr) auto;align-items:center;gap:11px;min-height:64px;border-bottom:1px solid var(--line);font-size:11px; }.migration-row:last-child { border:0; }.migration-row > strong { font-size:12px; }.migration-row > span:nth-last-child(2) { color:var(--ink-soft); }.page-section.note-banner { align-items:center; }.page-section.note-banner > span { line-height:1.7; }
-  @media(max-width:760px) { .migration-row { grid-template-columns:30px minmax(0,1fr) auto;gap:7px;min-height:69px; }.migration-row > span:nth-child(3),.migration-row > :global(svg):nth-child(4) { display:none; }.migration-row > span:nth-child(5) { grid-column:2;grid-row:2; }.migration-row > :last-child { grid-column:3;grid-row:1/3; }.recovery-hero { grid-template-columns:48px minmax(0,1fr);padding:14px; }.recovery-hero .setup-icon { width:43px;height:43px; }.recovery-hero :global(.pill) { grid-column:2; } }
+  .recovery-hero { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 17px; padding: var(--inset); }
+  .recovery-hero p { margin-top: 5px; line-height: 1.75; }
+  .migration-list { padding: 4px var(--inset); }
+  .migration-row { display: grid; grid-template-columns: auto 1fr 1fr auto 1.4fr auto; align-items: center; gap: 12px; min-height: 70px; padding: 11px 0; font-size: 14px; }
+  .migration-row + .migration-row { border-top: 1px solid var(--line); }
+  .migration-row > span:nth-last-child(2) { color: var(--ink-soft); }
+  @media (max-width: 960px) {
+    .migration-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 10px; }
+    .migration-row > span:nth-child(3), .migration-row > :global(svg):nth-child(4) { display: none; }
+    .migration-row > span:nth-child(5) { grid-column: 2; font-size: 13px; }
+    .migration-row > :global(.pill) { grid-area: 1 / 3 / 3; }
+    .migration-row .settings-icon { grid-row: span 2; }
+    .recovery-hero { grid-template-columns: auto minmax(0, 1fr); gap: 10px; }
+    .recovery-hero .setup-icon { width: 43px; height: 43px; border-radius: 13px; }
+    .recovery-hero :global(.pill) { grid-column: 2; }
+  }
 </style>

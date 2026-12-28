@@ -7,7 +7,7 @@
   import PageHeader from '../components/PageHeader.svelte';
   import Pill from '../components/Pill.svelte';
   import Toggle from '../components/Toggle.svelte';
-  import QuoteGuide from '../components/QuoteGuide.svelte';
+  import PhoneTest from '../components/PhoneTest.svelte';
   let { onconfirm, onopen }: { onconfirm: (kind: string) => void; onopen: (page: 'overview' | 'help') => void } = $props();
   let step = $state(app.preview ? 0 : Math.min(app.setup.step, 7));
   let appId = $state('');
@@ -20,6 +20,17 @@
   let error = $state('');
   let revealHelp = $state(false);
   let autoStart = $state(app.snapshot.startup);
+  let content: HTMLDivElement;
+  $effect(() => {
+    const current = step;
+    const frame = requestAnimationFrame(() => {
+      if (step === current && content) {
+        content.closest('.main-scroll')?.scrollTo(0, 0);
+        content.focus({ preventScroll: true });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  });
   const groups = ['准备', '机器人', '连接', '绑定', '完成'];
   const currentGroup = $derived(step === 0 ? 0 : step === 1 ? 1 : step <= 3 ? 2 : step === 4 ? 3 : 4);
   const labels = ['检查并准备', '我已准备好', '保存并连接', '重新连接', '确认绑定', '启动助手', '安装提醒钩子', '进入概览'];
@@ -62,21 +73,35 @@
       }
       if (await perform('complete_binding', { openId: openId.trim(), confirmed: permission })) {
         openId = '';
-        if (app.preview) step = 5;
+        if (app.preview) {
+          app.snapshot.configured = true;
+          app.snapshot.appId = appId.trim();
+          app.snapshot.runtime = 'stopped';
+          app.snapshot.hooks = 'missing';
+          app.snapshot.sandbox = sandbox;
+          app.snapshot.testSubmitted = false;
+          app.snapshot.receivedByUser = false;
+          step = 5;
+        }
         else if (app.setup.step === 8) onopen('overview');
       }
     } else if (step === 5) {
       if (await perform('start_runtime')) {
-        if (app.preview) { app.snapshot.runtime = 'ready'; step = 6; }
+        if (app.preview) { app.snapshot.runtime = 'ready'; app.snapshot.qq = 'ready'; app.snapshot.qqApi = 'ready'; step = 6; }
         else await perform('advance_setup', { step: 6 });
       }
     } else if (step === 6) {
       if (await perform('install_hooks')) {
-        if (app.preview) step = 7;
+        if (app.preview) { app.snapshot.hooks = 'ready'; step = 7; }
         else await perform('advance_setup', { step: 7 });
       }
     } else {
       if (autoStart !== app.snapshot.startup && !(await perform('set_startup', { enabled: autoStart }))) return;
+      if (app.preview) {
+        app.snapshot.startup = autoStart;
+        app.snapshot.startupEnabled = autoStart;
+        app.snapshot.startupConfiguredVerified = autoStart;
+      }
       if (app.preview || await perform('advance_setup', { step: 8 })) onopen('overview');
     }
   }
@@ -86,7 +111,7 @@
     if (await perform('cancel_pairing')) onopen('overview');
   }
   async function skipHooks() {
-    if (app.preview) step = 7;
+    if (app.preview) { app.snapshot.hooks = 'missing'; step = 7; }
     else await perform('advance_setup', { step: 7 });
   }
   function back() { if (!busy && step <= 2 && step > 0) { step--; error = ''; } }
@@ -102,25 +127,29 @@
 </script>
 
 <div class="page setup-page">
-  <PageHeader title="首次配置" subtitle="配置进度保存在本机，可稍后继续。">
+  <PageHeader title={app.setup.rebind ? '更换 QQ 绑定' : '首次配置'} subtitle="配置进度保存在本机，可稍后继续。">
     <Button variant="ghost" icon="close" disabled={busy} aria-label="稍后继续" onclick={() => void later()}></Button>
   </PageHeader>
-  <div class="progress-steps" aria-label="配置进度">
-    {#each groups as group, i}<div class="step" class:current={i === currentGroup} class:done={i < currentGroup}><span class="step-count">{#if i < currentGroup}<Icon name="check" size={13}/>{:else}{i + 1}{/if}</span>{group}</div>{/each}
-  </div>
-  <div class="setup-content">
+  <ol class="progress-steps" aria-label="配置进度">
+    {#each groups as group, i}
+      <li class="step" class:current={i === currentGroup} class:done={i < currentGroup} aria-current={i === currentGroup ? 'step' : undefined}>
+        <span class="step-count">{#if i < currentGroup}<Icon name="check" size={14}/>{:else}{i + 1}{/if}</span>{group}
+      </li>
+    {/each}
+  </ol>
+  <div class="setup-content" bind:this={content} tabindex="-1">
     <div class="setup-icon"><Icon name={step === 4 ? 'user' : step === 7 ? 'success' : 'bot'} size={32}/></div>
     {#if step === 0}
-      <h1 class="setup-title">让 Codex 与你保持连接</h1>
-      <p class="setup-subtitle">用 QQ 接收任务提醒，引用一条消息，就能继续对应对话。</p>
+      <h2 class="setup-title">用 QQ 收提醒、接着做任务</h2>
+      <p class="setup-subtitle">准备好本人 QQ 和一台运行 Codex 的 Windows 电脑。没有机器人也可以从下一步开始。</p>
       <div class="surface phase-list">
-        <div class="phase-row"><Icon name="monitor"/><span>Windows 桌面应用</span><Pill tone="info">独立运行</Pill></div>
-        <div class="phase-row"><Icon name="shield"/><span>内置运行环境与已校验网关</span><Pill tone="info">随安装提供</Pill></div>
-        <div class="phase-row"><Icon name="lock"/><span>保留 Codex 账号、模型与历史</span></div>
-        <div class="phase-row"><Icon name="code"/><span>Codex 本机连接</span><Pill tone={app.snapshot.codex === 'ready' ? 'success' : 'warning'}>{app.snapshot.codex === 'ready' ? '已连接' : app.snapshot.codex === 'limited' ? '已连接 · 控制受限' : '尚未就绪，可先配置 QQ'}</Pill></div>
+        <div class="phase-row"><Icon name="bot"/><span>创建或选择 QQ 机器人</span><Pill tone="info">QQ 开放平台</Pill></div>
+        <div class="phase-row"><Icon name="user"/><span>私聊机器人，绑定自己的 QQ</span><Pill>本人授权</Pill></div>
+        <div class="phase-row"><Icon name="phone"/><span>启动助手，测试手机收信</span><Pill>可稍后验证</Pill></div>
+        <div class="phase-row"><Icon name="code"/><span>Codex 本机连接</span><Pill tone={app.snapshot.codex === 'ready' ? 'success' : 'warning'}>{app.snapshot.codex === 'ready' ? '已连接' : app.snapshot.codex === 'limited' ? '控制受限' : '可稍后连接'}</Pill></div>
       </div>
     {:else if step === 1}
-      <h1 class="setup-title">准备你的 QQ 机器人</h1>
+      <h2 class="setup-title">准备你的 QQ 机器人</h2>
       <p class="setup-subtitle">还没有机器人？跟着下面三步完成。</p>
       <div class="surface credential-form">
         <h3>1 · 创建机器人</h3><p class="muted">打开 QQ 开放平台，登录控制台并创建机器人，按平台要求完成认证。</p>
@@ -130,7 +159,7 @@
         <div class="note-banner"><Icon name="lock" size={17}/><span>AppSecret 是机器人密钥，不是 QQ 密码。仅在下一页本机填写，不要发到聊天或 GitHub。</span></div>
       </div>
     {:else if step === 2}
-      <h1 class="setup-title">连接你的机器人</h1><p class="setup-subtitle">凭据只通过本机配置服务保存。</p>
+      <h2 class="setup-title">连接你的机器人</h2><p class="setup-subtitle">{app.preview ? '预览只需虚构的示例值，请勿输入真实密钥。' : '凭据只通过本机配置服务保存。'}</p>
       <div class="surface credential-form">
         <label for="setup-app-id">机器人 AppID</label><input class="text-input" id="setup-app-id" bind:value={appId} inputmode="numeric" autocomplete="off" placeholder="输入机器人 AppID"/>
         <label for="setup-secret">AppSecret</label><input class="text-input" id="setup-secret" type={revealSecret ? 'text' : 'password'} bind:value={secret} autocomplete="new-password" placeholder="仅在本机输入密钥"/><button class="text-button" onclick={() => revealSecret = !revealSecret}>{revealSecret ? '隐藏本次输入' : '显示本次输入'}</button>
@@ -138,65 +167,115 @@
         <small>AppID 不是普通 QQ 号。密钥提交后清除页面字段；已有有效配置不会被覆盖。</small>
       </div>
     {:else if step === 3}
-      <h1 class="setup-title">{busy ? '正在连接 QQ' : '继续 QQ 连接'}</h1>
+      <h2 class="setup-title">{busy ? '正在连接 QQ' : '继续 QQ 连接'}</h2>
       <p class="setup-subtitle">等待本次连接完成认证。旧日志和本地 API 均不能代替 QQ 就绪。</p>
       <div class="surface phase-list"><div class="phase-row"><Icon name={busy ? 'loader' : 'link'} class={busy ? 'spin' : ''}/><span>{busy ? '认证连接，等待本次 QQ READY（最多 45 秒）' : '已保存的配置可以继续连接，无需再次填写密钥'}</span><Pill tone="warning">待核对</Pill></div></div>
       <Button variant="ghost" disabled={busy} onclick={() => void editCredentials()}>返回修改凭据</Button>
     {:else if step === 4}
-      <h1 class="setup-title">绑定你的 QQ</h1><p class="setup-subtitle">只允许你指定的 QQ 身份控制这台电脑。</p>
+      <h2 class="setup-title">绑定你的 QQ</h2><p class="setup-subtitle">只允许你指定的 QQ 身份控制这台电脑。</p>
       <div class="surface binding-status"><span class="status-dot success"></span><span>本次 QQ 连接已就绪</span></div>
       <section class="surface bind-card"><span class="bind-number">1</span><div><h3>用自己的 QQ 私聊机器人</h3><p>发送下面的指令，获取你的身份标识。</p><div class="command-field"><strong>绑定</strong><Button variant="ghost" icon="copy" onclick={() => void copy()}>复制指令</Button></div></div></section>
-      <section class="surface bind-card"><span class="bind-number">2</span><div><h3>填写机器人返回的 OpenID</h3><label class="visually-hidden" for="openid">机器人返回的 OpenID</label><input id="openid" bind:value={openId} autocomplete="off" spellcheck="false" placeholder="粘贴机器人返回的 OpenID"/><small>填写 OpenID，而非 QQ 号码。</small><label class="checkbox-row"><input type="checkbox" bind:checked={permission}/><span>只允许这个 QQ 身份控制本机</span></label><button class="binding-help" aria-expanded={revealHelp} onclick={() => revealHelp = !revealHelp}>找不到 OpenID？</button>{#if revealHelp}<p class="help-inline">确认在本人 QQ 私聊已配置的机器人发送“绑定”，并已添加测试成员。不要填写 QQ 号或引用他人的身份。</p>{/if}</div></section>
+      <section class="surface bind-card"><span class="bind-number">2</span><div><h3>填写机器人返回的 OpenID</h3><label class="visually-hidden" for="openid">机器人返回的 OpenID</label><input id="openid" bind:value={openId} autocomplete="off" spellcheck="false" placeholder="粘贴机器人返回的 OpenID"/><small>填写 OpenID，而非 QQ 号码。</small><label class="checkbox-row"><input type="checkbox" bind:checked={permission}/><span>只允许这个 QQ 身份控制本机</span></label><button class="binding-help" aria-expanded={revealHelp} onclick={() => revealHelp = !revealHelp}>找不到 OpenID？ <Icon name={revealHelp ? 'down' : 'right'} size={16}/></button>{#if revealHelp}<p class="help-inline">确认在本人 QQ 私聊已配置的机器人发送“绑定”，并已添加测试成员。不要填写 QQ 号或引用他人的身份。</p>{/if}</div></section>
     {:else if step === 5}
-      <h1 class="setup-title">启动正式助手</h1><p class="setup-subtitle">绑定已保存。接下来启动监听与正式 QQ 连接。</p>
+      <h2 class="setup-title">启动正式助手</h2><p class="setup-subtitle">绑定已保存。接下来启动监听与正式 QQ 连接。</p>
       <div class="surface phase-list"><div class="phase-row"><Icon name="user"/><span>授权身份 · {app.snapshot.identity || '已保存'}</span></div><div class="phase-row"><Icon name="activity"/><span>正式助手</span><Pill tone={app.snapshot.runtime === 'ready' ? 'success' : 'warning'}>{app.snapshot.runtime === 'ready' ? '运行中' : '待启动'}</Pill></div></div>
     {:else if step === 6}
-      <h1 class="setup-title">设置任务提醒</h1><p class="setup-subtitle">在 Codex 完成任务或需要你参与时接收提醒。</p>
+      <h2 class="setup-title">设置任务提醒</h2><p class="setup-subtitle">在 Codex 完成任务或需要你参与时接收提醒。</p>
       <div class="surface hook-preview"><strong>将要变更</strong><div class="preview-line"><Icon name="check" size={16}/>合并本程序的提醒钩子</div><div class="preview-line"><Icon name="check" size={16}/>启用 Codex hooks 功能</div><p class="muted">其他设置保留。安装后如 Codex 提示命令信任，请在电脑上核对。</p></div>
       <Button variant="ghost" disabled={busy} onclick={() => void skipHooks()}>稍后设置提醒</Button>
     {:else}
-      <h1 class="setup-title">开始第一次 QQ 操作</h1><p class="setup-subtitle">每一条引用，都指向一个明确的对话。</p>
+      <h2 class="setup-title">验证收信，试一次引用回复</h2>
+      <p class="setup-subtitle">可以稍后在“连接与授权”中验证收信。</p>
       <section class="surface credential-form">
-        <h3>1 · 私聊机器人发送“帮助”和“对话”</h3><p class="muted">找到机器人返回的对话列表。</p>
-        <h3>2 · 右键机器人消息，左键“引用”</h3><p class="muted">确认输入框出现正确的引用预览，再输入列表序号选择对话。</p>
-        <h3>3 · 再引用回执，发送任务或“设置”</h3><p class="muted">之后每条操作都需要对应引用。一次选择不会永久锁定目标。</p>
-        <div class="note-banner"><Icon name="info" size={17}/><span>本机连接、平台受理与 QQ 聊天实收分别核对。手机推送尚需在手机上确认。</span></div>
-        <Button variant="secondary" onclick={() => onconfirm('test-message')}>发送测试消息…</Button>
+        <PhoneTest {onconfirm}/>
+        {#if app.error}<div role="alert" class="error-banner">{app.error}</div>{/if}
       </section>
-      <QuoteGuide/>
-      <div class="row"><Button variant="ghost" onclick={() => void navigator.clipboard.writeText('帮助').then(() => app.notify('已复制帮助指令')).catch(() => app.notify('请在 QQ 私聊发送：帮助'))}>复制帮助指令</Button><Button variant="ghost" onclick={() => onopen('help')}>查看使用说明</Button></div>
+      <section class="surface credential-form">
+        <h3>用自己的 QQ 私聊机器人</h3>
+        <p>发送“对话”，长按或右键引用返回的列表，回复序号。再引用选中对话的回执，发送“设置”查看当前状态。</p>
+        <small>每次操作都要引用目标。进入概览后，打开“QQ 指令”可以查看更多示例。</small>
+      </section>
       <div class="surface finish-autostart"><Toggle checked={autoStart} label="登录 Windows 后启动" onchange={(v) => autoStart = v}/><span>登录 Windows 后启动</span><small>点击“进入概览”时保存；实际登录效果另行核对。</small></div>
     {/if}
   </div>
-  {#if busy || error}<div class:error-banner={!!error} class="setup-feedback" aria-live="polite">{#if busy}<Icon name="loader" class="spin" size={17}/>正在处理，请等待当前步骤的确认…{:else}<Icon name="error" size={17}/>{error}{/if}</div>{/if}
-  <footer class="setup-footer"><div class="setup-foot-left"><span class="muted small">已提交进度保存在本机</span><Button variant="ghost" disabled={busy} onclick={() => void later()}>稍后继续</Button></div><div class="row">{#if step > 0 && step < 3}<Button variant="secondary" disabled={busy} onclick={back}>上一步</Button>{/if}<Button variant="primary" loading={busy} onclick={() => void forward()}>{labels[step]}</Button></div></footer>
+  <footer class="setup-footer glass">
+    {#if error}
+      <div class="error-banner" role="alert"><Icon name="error" size={17}/>{error}</div>
+    {/if}
+    <div class="setup-footer-actions">
+      <Button variant="ghost" disabled={busy} onclick={() => void later()}>稍后继续</Button>
+      {#if busy}<span class="muted small" role="status">正在处理，请等待确认…</span>{/if}
+      <div class="row">
+        {#if step > 0 && step < 3}<Button disabled={busy} onclick={back}>上一步</Button>{/if}
+        <Button variant="primary" loading={busy} onclick={() => void forward()}>{labels[step]}</Button>
+      </div>
+    </div>
+  </footer>
 </div>
 
 <style>
-  .setup-page { position:relative;padding-top:22px;display:flex;flex-direction:column;min-height:100%; }
-  .setup-page :global(.page-header) { min-height:42px;margin-bottom:8px; }
-  .setup-content { flex:1;padding-bottom:16px;width:min(760px,100%);margin:0 auto; }
-  .phase-list { padding:5px 18px;border-radius:20px; }
-  .phase-row { display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:12px;min-height:59px;border-bottom:1px solid var(--line); }
-  .phase-row:last-child { border:0; }
-  .credential-form { display:grid;gap:14px;padding:22px 25px;border-radius:20px; }
-  .credential-form h3 { margin-top:6px;font-size:15px; }
-  .credential-form p { line-height:1.8; }
-  .credential-form small { color:var(--muted); }
-  .checkbox-row { display:flex;align-items:center;gap:9px;padding-top:12px;font-size:13px; }
-  .checkbox-row input { width:18px;height:18px;accent-color:var(--blue); }
-  .binding-status { display:flex;align-items:center;gap:12px;padding:16px 22px;margin-bottom:12px; }
-  .bind-card { display:grid;grid-template-columns:38px minmax(0,1fr);gap:16px;padding:20px 24px;margin-top:12px; }
-  .bind-card h3 { font-size:17px;margin-bottom:8px; }.bind-card p { color:var(--muted);margin-bottom:10px; }
-  .bind-number { display:grid;place-items:center;width:36px;height:36px;border-radius:11px;color:var(--blue-dark);background:var(--blue-wash);font-weight:700; }
-  .command-field { display:flex;justify-content:space-between;align-items:center;background:var(--blue-wash);padding:6px 14px;border-radius:12px; }
-  .bind-card input:not([type]) { width:100%;margin:8px 0; }
-  .binding-help { display:block;margin-top:15px;color:var(--blue); }.help-inline { margin-top:10px; }
-  .hook-preview { display:grid;gap:15px;padding:24px; }.preview-line { display:flex;gap:8px;align-items:center; }
-  .finish-autostart { display:grid;grid-template-columns:45px minmax(0,1fr);align-items:center;gap:7px;padding:17px;margin-top:14px; }
-  .finish-autostart :global(.toggle) { grid-row:span 2; }.finish-autostart small { color:var(--muted); }
-  .setup-feedback { display:flex;justify-content:center;gap:10px;padding:14px;font-size:13px; }
-  .setup-footer { position:sticky;bottom:0;z-index:2;backdrop-filter:blur(24px);background:var(--surface);border-top:1px solid var(--line);padding:16px 0;display:flex;justify-content:space-between;gap:12px; }
-  .setup-foot-left { display:flex;flex-direction:column;gap:3px;align-items:flex-start; }
-  @media(max-width:640px) { .credential-form,.bind-card { padding:16px; }.setup-foot-left > span { display:none; }.phase-row { gap:8px; } }
+  .setup-page { display: flex; flex-direction: column; min-height: 100%; gap: 18px; padding-bottom: 16px; }
+  .setup-page :global(.page-header) { margin-bottom: 0; }
+  .progress-steps, .setup-content, .setup-footer { width: min(740px, 100%); margin-inline: auto; }
+  .progress-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin-block: 0; padding: 5px; list-style: none; border: 1px solid var(--rim); border-radius: 28px; background: var(--glass); backdrop-filter: var(--blur); }
+  .step { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 38px; padding: 3px; border-radius: 22px; color: var(--muted); font-size: 14px; font-weight: 550; }
+  .step-count { display: grid; place-items: center; width: 22px; height: 22px; border: 1px solid currentColor; border-radius: 50%; font-size: 12px; }
+  .step.current { background: var(--blue-fill); color: white; box-shadow: var(--shadow-contact); }
+  .step.done { color: var(--success); }
+  .setup-content { flex: 1; outline: none; }
+  .setup-icon { margin: 4px auto 12px; }
+  .setup-title { font-size: 26px; font-weight: 700; letter-spacing: -.02em; text-align: center; }
+  .setup-subtitle { margin: 6px 0 20px; text-align: center; font-size: 14px; color: var(--muted); }
+  .phase-list { padding: 4px var(--inset); }
+  .phase-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 59px; padding: 12px 0; }
+  .phase-row + .phase-row { border-top: 1px solid var(--line); }
+  .phase-row > :global(svg), .preview-line > :global(svg) { color: var(--blue-dark); }
+  .credential-form { display: grid; gap: 11px; padding: var(--inset); }
+  .credential-form h3:not(:first-child) { margin-top: 6px; }
+  .credential-form p { line-height: 1.7; font-size: 14px; }
+  .credential-form small { color: var(--muted); }
+  .credential-form .text-button { justify-self: end; }
+  .binding-status { display: flex; align-items: center; gap: 12px; padding: 14px var(--inset); }
+  .bind-card { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 15px; padding: var(--inset); margin-top: 12px; }
+  .bind-card h3 { margin-bottom: 7px; }
+  .bind-card p, .bind-card small { color: var(--muted); margin-bottom: 10px; }
+  .bind-number { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--blue-wash); color: var(--blue-dark); font-weight: 700; }
+  .command-field { display: flex; justify-content: space-between; align-items: center; background: var(--blue-wash); padding: 6px 10px 6px 16px; border-radius: 14px; }
+  .bind-card input:not([type]) { margin: 5px 0; }
+  .bind-card .checkbox-row { margin-top: 12px; }
+  .binding-help { display: flex; align-items: center; gap: 8px; margin-top: 10px; min-height: 34px; border: 0; background: transparent; color: var(--blue-dark); padding: 0; font-size: 14px; }
+  .help-inline { margin-top: 7px; }
+  .hook-preview { display: grid; gap: 15px; padding: var(--inset); }
+  .preview-line { display: flex; align-items: center; gap: 8px; }
+  .finish-autostart { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 4px 14px; padding: var(--inset); margin-top: 12px; }
+  .finish-autostart :global(.toggle) { grid-row: span 2; }
+  .finish-autostart small { color: var(--muted); }
+  .setup-footer { position: sticky; bottom: 10px; z-index: 2; padding: 11px 13px; }
+  .setup-footer .error-banner { margin-bottom: 10px; }
+  .setup-footer-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  @media (max-height: 640px) {
+    .setup-page { gap: 12px; }
+    .setup-page :global(.page-header p), .setup-icon { display: none; }
+    .setup-subtitle { margin-bottom: 12px; }
+    .phase-row { min-height: 46px; padding-block: 8px; }
+    .setup-title { font-size: 22px; }
+    .setup-footer { padding-block: 7px; }
+  }
+  @media (max-width: 640px) {
+    .setup-page { gap: 14px; }
+    .progress-steps { gap: 2px; border-radius: 20px; }
+    .step { flex-direction: column; gap: 2px; border-radius: 15px; padding: 6px 1px; font-size: 12px; }
+    .step-count { width: 19px; height: 19px; font-size: 11px; }
+    .setup-title { font-size: 22px; }
+    .setup-subtitle { font-size: 13px; }
+    .phase-row { gap: 7px; grid-template-columns: 22px minmax(0, 1fr) minmax(0, auto); }
+    .phase-row :global(.pill) { max-width: 100px; }
+    .bind-card { gap: 9px; }
+    .bind-number { width: 25px; height: 25px; }
+    .setup-footer { padding: 8px; }
+    .setup-footer-actions { flex-wrap: wrap; }
+    .setup-footer-actions .muted { order: -1; flex-basis: 100%; text-align: center; }
+    .setup-footer .row { gap: 5px; }
+    .setup-footer :global(.button) { padding-inline: 9px; }
+  }
 </style>

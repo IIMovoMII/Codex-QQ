@@ -5,13 +5,13 @@
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import PageHeader from '../components/PageHeader.svelte';
+  import SectionTabs from '../components/SectionTabs.svelte';
   import Segmented from '../components/Segmented.svelte';
   import Toggle from '../components/Toggle.svelte';
-  let { onconfirm, onopen }: { onconfirm: (kind: string) => void; onopen: (page: 'updates' | 'help') => void } = $props();
-  let tab = $state(app.subroute || 'appearance');
+  let { onconfirm, onopen }: { onconfirm: (kind: string) => void; onopen: (page: 'recovery' | 'help', sub?: string) => void } = $props();
+  const tab = $derived(app.subroute || 'general');
   let startupBusy = $state(false);
   let startupRepairOpen = $state(false);
-  const tabs = [{ value: 'general', label: '通用' }, { value: 'appearance', label: '外观' }, { value: 'data', label: '数据与隐私' }];
 
   async function setStartup(value: boolean) {
     if (startupBusy) return;
@@ -19,9 +19,14 @@
     try {
       const result = await execute('set_startup', { enabled: value });
       if (result.status !== 'confirmed') { app.notify('自启项修改结果尚未确认，请先重新核对。'); return; }
-      if (result.preview) app.snapshot.startup = value;
-      else if (result.data?.snapshot) app.applySnapshot(result.data.snapshot);
-      app.notify(result.preview ? '预览已更新；没有修改 Windows 自启项。' : '自启配置已回读。实际登录效果尚待验证。');
+      if (result.preview) {
+        app.snapshot.startup = value;
+        app.snapshot.startupEnabled = value;
+        app.snapshot.startupConfiguredVerified = value;
+        app.snapshot.startupVerified = false;
+      } else if (result.data?.snapshot) app.applySnapshot(result.data.snapshot);
+      else { app.notify('未读取到新的自启状态，请重新核对。', true); return; }
+      app.notify(result.preview ? '预览已更新；没有修改 Windows 自启项。' : '已重新读取自启配置。');
     } catch { app.notify('无法核对 Windows 实际启动项。', true); }
     finally { startupBusy = false; }
   }
@@ -33,27 +38,36 @@
       if (result.preview) app.notify('预览不会读取 Windows 自启状态。');
       else if (result.data?.snapshot) {
         app.applySnapshot(result.data.snapshot);
-        app.notify('已回读 Windows 登录启动状态。实际登录效果尚待验证。');
+        app.notify('已重新读取 Windows 启动状态。');
       } else app.notify('系统自启状态回执缺少快照。', true);
     } catch { app.notify('无法读取 Windows 登录启动状态。', true); }
   }
 </script>
 
 <div class="page">
-  <PageHeader title="设置" subtitle="仅管理 Codex-QQ 自身的外观与运行偏好" />
-  <Segmented label="设置分类" value={tab} onchange={(value) => tab = value} options={tabs} />
+  <PageHeader title="设置" subtitle="管理启动方式、界面外观和本机数据" />
+  <SectionTabs group="settings"/>
 
   {#if tab === 'appearance'}
     <section class="page-section">
       <div class="section-heading"><h2>主题</h2></div>
-      <div class="choice-grid theme-choices">
-        {#each [{ value: 'light', label: '浅色' },{ value: 'dark', label: '深色' },{ value: 'system', label: '跟随系统' }] as theme}
-          <button class="theme-choice" class:selected={app.preferences.theme === theme.value} aria-pressed={app.preferences.theme === theme.value} onclick={() => app.preference('theme', theme.value as Preferences['theme'])}>
-            <span class="theme-preview {theme.value}">{#if app.preferences.theme === theme.value}<span class="theme-check"><Icon name="check" size={16}/></span>{/if}</span><span>{theme.label}</span>
+      <div class="theme-choices" role="group" aria-label="选择主题">
+        {#each tabsTheme as theme}
+          {@const selected = app.preferences.theme === theme.value}
+          <button class="theme-choice surface" aria-pressed={selected} onclick={() => app.preference('theme', theme.value)}>
+            <span class="theme-preview {theme.value}" aria-hidden="true">
+              <span class="mini-window">
+                <span class="mini-sidebar"><i></i><i></i><i></i></span>
+                <span class="mini-content"><i></i><i></i><i></i></span>
+              </span>
+            </span>
+            <span class="theme-caption">
+              <Icon name={theme.icon} size={17}/>{theme.label}
+              <span class="theme-check">{#if selected}<Icon name="check" size={14} stroke={2.5}/>{/if}</span>
+            </span>
           </button>
         {/each}
       </div>
-      <div class="theme-segment"><Segmented label="选择主题" value={app.preferences.theme} onchange={(value) => app.preference('theme', value as Preferences['theme'])} options={tabsTheme}/></div>
     </section>
 
     <section class="page-section">
@@ -70,24 +84,35 @@
     <section class="page-section">
       <div class="section-heading"><h2>启动与窗口</h2></div>
       <div class="surface settings-list">
-        <div class="settings-row"><span class="settings-icon"><Icon name="power" size={18}/></span><div class="settings-copy"><strong>登录 Windows 后启动</strong><span>关闭窗口时助手仍会在托盘运行</span></div><Toggle checked={app.snapshot.startup} label="登录 Windows 后启动" disabled={startupBusy} onchange={(value) => void setStartup(value)}/></div>
+        <div class="settings-row"><span class="settings-icon"><Icon name="power" size={18}/></span><div class="settings-copy"><strong>登录 Windows 后启动</strong><span>关闭窗口时助手仍会在托盘运行</span></div><Toggle checked={app.snapshot.startup} label="登录 Windows 后启动" disabled={startupBusy || !app.loaded} onchange={(value) => void setStartup(value)}/></div>
         <div class="settings-row"><span class="settings-icon"><Icon name="laptop" size={18}/></span><div class="settings-copy"><strong>手动启动时显示</strong><span>登录自启仍只驻留托盘</span></div><Segmented label="手动启动行为" value={app.preferences.startupView} onchange={(v) => app.preference('startupView', v as Preferences['startupView'])} options={[{value:'overview',label:'打开概览'},{value:'tray',label:'驻留托盘'}]}/></div>
-        <div class="settings-row"><span class="settings-icon"><Icon name="eye" size={18}/></span><div class="settings-copy"><strong>关闭窗口的行为</strong><span>关闭窗口后继续监听和投递</span></div><span class="muted small">继续驻留托盘</span></div>
       </div>
     </section>
     <section class="page-section">
       <div class="section-heading"><h2>Windows 自启核对</h2><Button variant="ghost" icon="refresh" onclick={() => void refreshStartup()}>重新核对</Button></div>
       <div class="surface settings-list">
-        <div class="settings-row"><span class="settings-icon"><Icon name="file" size={18}/></span><div class="settings-copy"><strong>启动命令</strong><span>应用内设置与 Windows 系统视角分别核对</span></div><span class="muted small">{app.preview ? '预览 · ' : '系统 · '}{app.snapshot.startup ? '已配置，登录效果待验证' : '尚未启用'}</span></div>
-        <div class="settings-row"><span class="settings-icon"><Icon name="shield" size={18}/></span><div class="settings-copy"><strong>Windows 启用状态</strong><span>{app.snapshot.startupVerified ? '已观察到正常登录后自动启动，助手与 QQ 均就绪' : '实际登录启动需要下次正常登录后验证'}</span></div><span class="muted small">{app.snapshot.startupEnabled ? 'Windows 已启用' : app.snapshot.startup ? '系统状态待核对' : 'Windows 未启用'}</span></div>
+        <div class="settings-row">
+          <span class="settings-icon"><Icon name="file" size={18}/></span>
+          <div class="settings-copy"><strong>启动命令</strong><span>检查启动项是否指向当前助手</span></div>
+          <span class="muted small">{!app.loaded ? '待核对' : !app.snapshot.startup ? '未配置' : app.snapshot.startupConfiguredVerified ? '已核对' : '待核对'}</span>
+        </div>
+        <div class="settings-row">
+          <span class="settings-icon"><Icon name="shield" size={18}/></span>
+          <div class="settings-copy"><strong>Windows 启用状态</strong><span>系统是否允许登录时启动</span></div>
+          <span class="muted small">{!app.loaded || app.snapshot.startupEnabled == null ? '待核对' : app.snapshot.startupEnabled ? 'Windows 已启用' : 'Windows 未启用'}</span>
+        </div>
+        <div class="settings-row">
+          <span class="settings-icon"><Icon name="activity" size={18}/></span>
+          <div class="settings-copy"><strong>登录后的实际运行</strong><span>正常登录后，检查助手是否自动启动并连接 QQ</span></div>
+          <span class="muted small">{!app.loaded ? '待核对' : app.snapshot.startupVerified ? '已验证登录' : app.snapshot.startup ? '待登录验证' : '未启用'}</span>
+        </div>
       </div>
       <div class="settings-foot"><Button variant="secondary" onclick={() => startupRepairOpen = true}>修复本应用启动项…</Button><Button variant="ghost" onclick={() => onconfirm('reset-window')}>重置窗口布局</Button></div>
       {#if startupRepairOpen}<div class="inline-warning"><Icon name="info" size={17}/><span>修复前会核验启动项是否属于 Codex-QQ，并与当前可执行文件路径比较。</span><Button variant="secondary" onclick={() => startupRepairOpen = false}>取消</Button><Button variant="primary" onclick={() => { startupRepairOpen = false; onconfirm('repair-startup'); }}>继续核验</Button></div>{/if}
     </section>
-    <section class="page-section">
-      <div class="section-heading"><h2>更新偏好</h2><Button variant="ghost" onclick={() => onopen('updates')}>前往更新设置 <Icon name="right" size={16}/></Button></div>
-      <div class="note-banner"><Icon name="info" size={17}/><span>启动时检查更新：{app.preferences.checkUpdates ? '开启' : '关闭'} · 自动安装：{app.preferences.automaticUpdates ? '开启，空闲时应用' : '关闭'}</span></div>
-    </section>
+    {#if app.update.status === 'available' || app.update.status === 'verified'}
+      <div class="page-section note-banner"><Icon name="download" size={18}/><span>有新版本可用</span><Button onclick={() => app.navigate('updates')}>查看更新</Button></div>
+    {/if}
 
   {:else}
     <section class="page-section">
@@ -98,24 +123,73 @@
         {/each}
       </div>
     </section>
+    <section class="page-section surface settings-list">
+      <div class="settings-row">
+        <span class="settings-icon"><Icon name="package" size={18}/></span>
+        <div class="settings-copy"><strong>安装迁移与恢复</strong><span>核对安装路径、网关和旧版配置</span></div>
+        <Button onclick={() => onopen('recovery')}>查看迁移</Button>
+      </div>
+    </section>
     <section class="page-section">
       <div class="section-heading"><h2>保留与隐私</h2></div>
       <div class="surface settings-list">
         <div class="settings-row"><span class="settings-icon"><Icon name="bell" size={17}/></span><div class="settings-copy"><strong>通知记录</strong><span>按助手现行保留策略维护；不在设置页重试或清空</span></div><span class="muted small">自动管理</span></div>
-        <div class="settings-row"><span class="settings-icon"><Icon name="lock" size={17}/></span><div class="settings-copy"><strong>诊断内容</strong><span>导出前预览并脱敏；不会自动上传</span></div><Button variant="secondary" onclick={() => onopen('help')}>查看诊断</Button></div>
+        <div class="settings-row"><span class="settings-icon"><Icon name="lock" size={17}/></span><div class="settings-copy"><strong>诊断内容</strong><span>导出前预览并脱敏；不会自动上传</span></div><Button variant="secondary" onclick={() => onopen('help', 'diagnostics')}>查看诊断</Button></div>
       </div>
     </section>
   {/if}
 </div>
 
 <script lang="ts" module>
-  const tabsTheme = [{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }, { value: 'system', label: '跟随系统' }];
+  const tabsTheme = [
+    { value: 'light', label: '浅色', icon: 'sun' },
+    { value: 'dark', label: '深色', icon: 'moon' },
+    { value: 'system', label: '跟随系统', icon: 'laptop' },
+  ] as const;
   const qualityOptions = [{ value: 'auto', label: '自动' }, { value: 'fine', label: '精致' }, { value: 'light', label: '轻盈' }];
 </script>
 
 <style>
-  .theme-choices { margin:15px 12px 13px; }.theme-segment { width:min(640px,100%); }.theme-segment :global(.segmented) { width:100%; }
-  .settings-foot { display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:15px; }.path-list { display:grid;padding:3px 17px;border-radius:16px; }.path-row { display:grid;grid-template-columns:34px minmax(0,1fr) 36px 36px;align-items:center;gap:10px;min-height:70px;border-bottom:1px solid var(--line); }.path-row:last-child { border-bottom:0; }.path-row strong { font-size:12px; }.path-row p { margin-top:2px;overflow-wrap:anywhere;font-size:10px; }
-  .inline-warning { display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 14px;margin-top:12px;border:1px solid var(--line);border-radius:12px;background:var(--warning-wash);font-size:11px; }.inline-warning span { flex:1;min-width:220px; }
-  @media(max-width:640px) { .theme-choices { margin:12px 0; }.theme-segment :global(.segmented) { min-height:37px; }.quality-row { grid-template-columns:29px minmax(0,1fr);padding:10px 0; }.quality-row :global(.segmented) { grid-column:2; }.settings-foot > span { flex-basis:100%; }.path-row { grid-template-columns:30px minmax(0,1fr) 31px 31px;gap:5px; }.path-row :global(.button) { width:31px;min-width:31px;padding:0; }.settings-row > :global(.segmented) { grid-column:2/-1;margin-bottom:10px; } }
+  .theme-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .theme-choice { display: grid; gap: 11px; padding: 8px; border-radius: 19px; transition: background 160ms, box-shadow 160ms; }
+  .theme-choice:hover { background: var(--surface-strong); }
+  .theme-choice[aria-pressed="true"] { border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue), 0 5px 17px var(--blue-wash); }
+  .theme-preview { position: relative; display: grid; place-items: center; height: clamp(96px, 9vw, 132px); overflow: hidden; border-radius: 13px; background: linear-gradient(130deg, #9fcfff, #e8f4ff 45%, #d0c2ff); }
+  .theme-preview.dark { background: linear-gradient(130deg, #23488b, #273958 45%, #48367d); }
+  .theme-preview.system { background: linear-gradient(105deg, #add7ff, #e5efff 49.9%, #273958 50%, #48367d); }
+  .mini-window { display: grid; grid-template-columns: 28% 1fr; width: 74%; height: 74%; border: 1px solid rgb(255 255 255 / 50%); border-radius: 10px; background: rgb(255 255 255 / 68%); box-shadow: 0 6px 12px rgb(6 23 62 / 17%); }
+  .dark .mini-window { background: rgb(21 25 36 / 77%); border-color: rgb(255 255 255 / 22%); }
+  .system .mini-window { background: linear-gradient(105deg, rgb(255 255 255 / 70%) 49.9%, rgb(21 25 36 / 77%) 50%); }
+  .mini-sidebar, .mini-content { display: grid; grid-template-rows: 18% 18% 18%; gap: 12%; padding: 10px 14%; }
+  .mini-sidebar { border-right: 1px solid rgb(120 151 208 / 20%); }
+  .mini-content { padding-inline: 10%; grid-template-rows: 13% 38% 24%; }
+  i { border-radius: 4px; background: rgb(133 157 202 / 20%); }
+  .mini-content i:first-child { width: 43%; background: rgb(122 143 190 / 40%); }
+  .mini-sidebar i:first-child { background: #187efa; }
+  .mini-content i:nth-child(2) { background: linear-gradient(120deg, rgb(87 181 253 / 35%), rgb(82 211 195 / 33%)); }
+  .theme-caption { display: flex; gap: 8px; align-items: center; padding: 0 6px 5px; font-size: 14px; font-weight: 600; }
+  .theme-check { display: grid; place-items: center; margin-left: auto; height: 20px; width: 20px; border: 1px solid var(--line-strong); border-radius: 50%; }
+  [aria-pressed="true"] .theme-check { border-color: transparent; background: var(--blue-fill); color: white; }
+  .settings-foot, .inline-warning { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 15px; }
+  .path-list { padding: 3px var(--inset); }
+  .path-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 10px; min-height: 70px; padding: 11px 0; }
+  .path-row + .path-row { border-top: 1px solid var(--line); }
+  .path-row p { margin-top: 2px; font-size: 13px; }
+  .inline-warning { padding: 13px 16px; border-radius: 16px; background: var(--warning-wash); font-size: 13px; }
+  .inline-warning span { flex: 1; min-width: 200px; }
+  @media (max-width: 640px) {
+    .theme-choices { gap: 9px; }
+    .theme-choice { position: relative; border-radius: 14px; padding: 5px; gap: 6px; }
+    .theme-preview { height: 70px; border-radius: 10px; }
+    .mini-window { width: 84%; }
+    .theme-caption { justify-content: center; font-size: 12px; gap: 4px; padding: 0 0 3px; }
+    .theme-caption > :global(svg) { width: 14px; }
+    .theme-check { position: absolute; top: 8px; right: 8px; }
+    [aria-pressed="false"] .theme-check { display: none; }
+    .settings-foot { gap: 7px; }
+    .settings-foot > span { flex-basis: 100%; }
+    .path-row { gap: 4px; }
+    .path-row p { font-size: 12px; }
+    .settings-row > .muted { max-width: 105px; text-align: right; }
+  }
 </style>

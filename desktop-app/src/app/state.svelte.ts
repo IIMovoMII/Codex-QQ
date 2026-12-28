@@ -21,11 +21,11 @@ function readPreferences(): Preferences {
     return p;
   } catch { return { ...defaultPreferences }; }
 }
-const scenarios: Scenario[] = ['ready', 'offline', 'stopped', 'unknown', 'empty', 'unconfigured'];
+const scenarios: Scenario[] = ['ready', 'verified', 'limited', 'offline', 'stopped', 'unknown', 'empty', 'unconfigured'];
 const candidate = new URLSearchParams(location.search).get('scenario') as Scenario;
 const initialScenario = scenarios.includes(candidate) ? candidate : 'ready';
 const nativeInitial: Snapshot = { revision: 0, observedAt: '', runtime: 'unknown', codex: 'unknown',
-  qq: 'unknown', configured: false, appId: '', sandbox: false, identity: '', hooks: 'missing',
+  qq: 'unknown', configured: false, appId: '', sandbox: false, identity: '', hooks: 'unknown',
   startup: false, startupVerified: false, receivedByUser: false };
 
 class AppState {
@@ -38,7 +38,9 @@ class AppState {
   loaded = $state(!isNative);
   setup = $state<SetupState>({ phase: 'new', step: 0, ready: false });
   checks = $state<Record<string, boolean>>({});
-  deliveryTotal = $state(0);
+  deliveryTotal = $state(isNative ? 0 : deliveriesFor(initialScenario).length);
+  loadingDeliveries = $state(false);
+  receiptUncertain = $state(false);
   deliveriesLoaded = $state(!isNative);
   logs = $state<{ time: string; level: string; component: string; text: string }[]>([]);
   logsLoaded = $state(!isNative);
@@ -61,6 +63,9 @@ class AppState {
     this.scenario = scenario;
     this.snapshot = snapshotFor(scenario);
     this.deliveries = deliveriesFor(scenario);
+    this.deliveryTotal = this.deliveries.length;
+    this.receiptUncertain = false;
+    this.error = '';
     if (scenario === 'unconfigured') this.navigate('setup');
   }
   navigate(page: Page, sub = '') {
@@ -76,6 +81,7 @@ class AppState {
   }
   applySnapshot(snapshot: Snapshot) {
     this.snapshot = snapshot;
+    this.receiptUncertain = false;
     if (!isNative) return;
     this.scenario = snapshot.configured ? 'ready' : 'unconfigured';
   }
@@ -86,8 +92,9 @@ class AppState {
     this.preferencesRevision = value.revision ?? this.preferencesRevision;
   }
   private invalidateConnections(command: Command) {
-    if (isNative && command === 'check_connections') {
-      this.snapshot = { ...this.snapshot, runtime: 'unknown', codex: 'unknown', qq: 'unknown' };
+    if (isNative && (command === 'check_connections' || command === 'run_checks')) {
+      this.checks = {};
+      this.snapshot = { ...this.snapshot, runtime: 'unknown', codex: 'unknown', qq: 'unknown', qqApi: 'unknown' };
     }
   }
   async initialize() {
@@ -103,6 +110,8 @@ class AppState {
       this.loaded = true;
       await this.refreshDeliveries();
     } catch (error) {
+      this.loaded = false;
+      this.deliveriesLoaded = false;
       this.error = typeof error === 'string' ? error : '本机服务无法读取，请退出助手后重新打开；必要时修复安装。';
       this.snapshot = { ...nativeInitial };
       this.deliveries = [];
@@ -135,7 +144,12 @@ class AppState {
     this.error = '';
     try {
       const result = await execute(command, params);
-      if (result.status !== 'confirmed') {
+      const missingSnapshot = !result.preview && (
+        (command === 'check_connections' && !result.data?.snapshot) ||
+        (command === 'run_checks' && (!result.data?.snapshot || !result.data.checks)) ||
+        (command === 'record_user_confirmation' && !result.data?.snapshot?.receivedByUser)
+      );
+      if (result.status !== 'confirmed' || missingSnapshot) {
         this.invalidateConnections(command);
         this.error = result.errorCode === 'update_wait_for_idle'
           ? '暂未开始安装：有活动任务、待发通知或尚未核实的状态。请稍后再试。'
@@ -168,20 +182,37 @@ class AppState {
     } finally { this.pending = this.pending.filter(item => item !== command); }
   }
   async refresh(quiet = false) {
+    if (!this.loaded && isNative) {
+      this.error = '';
+      await this.initialize();
+      if (this.loaded && this.snapshot.migrationRequired) this.navigate('recovery');
+      else if (this.loaded && (!this.snapshot.configured || this.setup.step < 8)) this.navigate('setup');
+      return;
+    }
     const ok = await this.run('check_connections');
-    if (ok && isNative) { this.loaded = true; await this.refreshDeliveries(); }
+    if (ok && isNative && !(quiet && this.page === 'notifications' && this.deliveries.length > 200)) {
+      await this.refreshDeliveries();
+    }
     if (ok && !quiet) this.notify(this.preview ? '示例状态已重新核对' : '连接检查完成');
   }
   async refreshDeliveries(more = false) {
-    if (!isNative) return;
+    if (!isNative || this.loadingDeliveries) return;
+    this.loadingDeliveries = true;
     try {
-    const result = await execute('list_notifications', { offset: more ? this.deliveries.length : 0, limit: 200 });
-    if (result.status === 'confirmed' && result.data?.deliveries) {
-      this.deliveries = more ? [...this.deliveries, ...result.data.deliveries] : result.data.deliveries;
-      this.deliveryTotal = result.data.total ?? this.deliveries.length;
+      const result = await execute('list_notifications', { offset: more ? this.deliveries.length : 0, limit: 200 });
+      const rows = result.data?.deliveries;
+      if (result.status !== 'confirmed' || !Array.isArray(rows)) {
+        this.deliveriesLoaded = false;
+        return;
+      }
+      // Polling can overlap the page boundary when a new notification arrives.
+      const merged = new Map((more ? this.deliveries : []).map(item => [item.id, item]));
+      for (const item of rows) merged.set(item.id, item);
+      this.deliveries = [...merged.values()];
+      this.deliveryTotal = result.data?.total ?? this.deliveries.length;
       this.deliveriesLoaded = true;
-    }
     } catch { this.deliveriesLoaded = false; }
+    finally { this.loadingDeliveries = false; }
   }
   async refreshLogs() {
     if (!isNative) return;
