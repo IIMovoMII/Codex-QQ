@@ -215,11 +215,13 @@ for (const mode of ['definite failure', 'uncertain result', 'wait for idle'] as 
       await expect(page.getByText('签名已验证', { exact: true })).toBeVisible();
       await expect(page.getByText('更新结果未确认', { exact: true })).toHaveCount(0);
       await install();
-      await expect(page.getByRole('button', { name: '正在安装', exact: true })).toBeDisabled();
-      expect(await page.evaluate(() => {
+      // The UI disables the button before the asynchronous native call is dispatched.
+      await expect.poll(() => page.evaluate(() => {
         const globals = window as unknown as Record<string, unknown>;
         return [globals.__downloads, globals.__installs];
       })).toEqual([1, 2]);
+      await expect(page.getByRole('button', { name: '重启并安装', exact: true })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: '正在安装', exact: true })).toBeDisabled();
     } else if (mode === 'definite failure') {
       await expect(page.getByRole('heading', { name: '检查更新失败', exact: true })).toBeVisible();
       await expect(page.getByText('暂时无法获取更新信息，请检查网络后重新检查。')).toBeVisible();
