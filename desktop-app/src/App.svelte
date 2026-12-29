@@ -121,7 +121,6 @@
         app.receiptUncertain = true;
         if (result) await app.run('get_snapshot');
       }
-      if (kind === 'apply-update') app.update.status = result ? 'installing' : 'failure';
       if (result) {
         activeOverlay = '';
         if (kind === 'stop') app.notify(app.preview ? '预览已停止示例助手；真实服务未受影响。' : '助手已停止。');

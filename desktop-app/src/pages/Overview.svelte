@@ -27,6 +27,8 @@
     }
   }
   const overview = $derived(summary(app.snapshot, app.loaded, !!app.error));
+  const resumeSetup = $derived(app.loaded && app.snapshot.configured && !app.snapshot.migrationRequired
+    && app.setup.phase === 'configured' && app.setup.step < 8);
   const link = $derived(capabilities(app.snapshot, app.loaded));
   const recent = $derived(app.deliveries.filter(item => item.ageDays < 7));
   const counts = $derived(deliveryCounts(recent));
@@ -79,7 +81,9 @@
         <h2>{overview.title}</h2>
         <span class="muted small">{overview.detail}</span>
       </div>
-      {#if overview.action}
+      {#if resumeSetup}
+        <Button variant="primary" onclick={() => onopen('setup')}>继续配置</Button>
+      {:else if overview.action}
         <Button variant="primary" onclick={resolveStatus}>{overview.action}</Button>
       {:else}
         <button class="text-button" onclick={() => onopen('help','diagnostics')}>连接诊断 <Icon name="right" size={14}/></button>

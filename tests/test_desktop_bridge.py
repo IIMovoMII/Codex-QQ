@@ -146,6 +146,36 @@ class DesktopBridgeTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def test_setup_returns_fresh_qq_status_after_waiting_for_formal_gateway(self):
+        data = self.bridge.data_dir
+        data.mkdir(exist_ok=True)
+        config = data / 'cc-connect.toml'
+        config.write_text('[[projects]]\nname="example"\n[[projects.platforms]]\n'
+                          'type="qqbot"\n[projects.platforms.options]\nallow_from="owner_example"\n')
+        (data / 'settings.json').write_text(json.dumps({
+            'mode': 'cc-connect', 'project': 'example', 'config_path': str(config),
+            'session': 'qqbot:owner_example', 'data_dir': str(data / 'qq'), 'executable': 'gateway.exe',
+        }))
+        with patch('desktop_bridge.read_monitor_pid', return_value=42), \
+                patch('desktop_bridge.qq_connection_status', side_effect=['offline', 'ready', 'ready']), \
+                patch('desktop_bridge.cc_connect_api_status', return_value='ready'), \
+                patch('desktop_bridge.codex_connection_status', return_value='offline'), \
+                patch.object(self.bridge, '_startup_status', return_value={
+                    'enabled': False, 'verified': True, 'systemEnabled': False}):
+            result = self.bridge.handle({'version': 1, 'requestId': 'runtime-ready',
+                                         'command': 'advance_setup', 'params': {'step': 6}})
+        self.assertEqual(result['status'], 'confirmed')
+        self.assertEqual(result['data']['setup']['step'], 6)
+        self.assertEqual(result['data']['snapshot']['qq'], 'ready')
+        self.assertEqual(result['data']['snapshot']['qqApi'], 'ready')
+
+    def test_setup_missing_codex_config_is_actionable_and_does_not_create_files(self):
+        result = self.bridge.handle({'version': 1, 'requestId': 'hooks', 'command': 'install_hooks'})
+        self.assertEqual(result['status'], 'unknown')
+        self.assertEqual(result['errorCode'], 'codex_config_missing')
+        self.assertFalse((self.bridge.codex_home / 'config.toml').exists())
+        self.assertFalse((self.bridge.codex_home / 'hooks.json').exists())
+
     def test_host_ready_arms_existing_enabled_install_without_erasing_logon_detection(self):
         from desktop_login import LoginEvidence
         exe = self.bridge.startup_executable

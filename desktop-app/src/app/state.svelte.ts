@@ -1,4 +1,4 @@
-import { execute, isNative, readSnapshot } from '../bridge/client';
+import { execute, isNative, readSetup, readSnapshot } from '../bridge/client';
 import type { Command, Page, Preferences, Scenario, Snapshot, SetupState } from '../bridge/contracts';
 import { applyNativeTheme } from '../bridge/client';
 import { deliveriesFor, snapshotFor } from '../preview/fixtures';
@@ -105,8 +105,7 @@ class AppState {
       this.applyPreferences(value.preferences);
       void applyNativeTheme(this.preferences.theme).catch(() => {});
       this.deliveries = [];
-      const setup = await execute('get_setup_state');
-      if (setup.data?.setup) this.setup = setup.data.setup;
+      this.setup = await readSetup();
       this.loaded = true;
       await this.refreshDeliveries();
     } catch (error) {
@@ -142,8 +141,16 @@ class AppState {
     if (this.pending.includes(command)) return false;
     this.pending = [...this.pending, command];
     this.error = '';
+    if (command === 'apply_update') this.update.status = 'installing';
     try {
       const result = await execute(command, params);
+      if (command === 'apply_update') {
+        this.update.operationId = result.operationId;
+        // The idle check runs before the updater takes the verified download.
+        if (result.status !== 'confirmed') {
+          this.update.status = result.errorCode === 'update_wait_for_idle' ? 'verified' : 'failure';
+        }
+      }
       const missingSnapshot = !result.preview && (
         (command === 'check_connections' && !result.data?.snapshot) ||
         (command === 'run_checks' && (!result.data?.snapshot || !result.data.checks)) ||
@@ -151,9 +158,13 @@ class AppState {
       );
       if (result.status !== 'confirmed' || missingSnapshot) {
         this.invalidateConnections(command);
-        this.error = result.errorCode === 'update_wait_for_idle'
-          ? '暂未开始安装：有活动任务、待发通知或尚未核实的状态。请稍后再试。'
-          : `操作结果尚未确认（${result.operationId}），请先核对。`;
+        if (result.errorCode === 'codex_config_missing') {
+          this.error = '未找到 Codex 配置文件。请先打开 Codex Desktop 完成初始化，再安装提醒钩子。';
+        } else if (result.errorCode === 'update_wait_for_idle') {
+          this.error = '暂未开始安装：有活动任务、待发通知或尚未核实的状态。请稍后再试。';
+        } else {
+          this.error = `操作结果尚未确认（${result.operationId}），请先核对。`;
+        }
         return false;
       }
       // The native service remains authoritative. Only preview commands mutate fixtures.
@@ -177,6 +188,7 @@ class AppState {
       return true;
     } catch {
       this.invalidateConnections(command);
+      if (command === 'apply_update') this.update.status = 'failure';
       this.error = '当前无法连接本机服务，操作结果尚未确认。请先查看诊断。';
       return false;
     } finally { this.pending = this.pending.filter(item => item !== command); }
@@ -268,8 +280,7 @@ class AppState {
     try {
       const result = await execute('get_update_guard');
       if (result.status !== 'confirmed' || result.data?.guard?.allowed !== true) return;
-      this.update.status = 'installing';
-      if (!await this.run('apply_update')) this.update.status = 'failure';
+      await this.run('apply_update');
     } catch { this.update.status = 'failure'; }
   }
   async cancelAppUpdate() {

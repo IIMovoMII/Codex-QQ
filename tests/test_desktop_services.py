@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src/codex_desktop_weixin"))
@@ -141,6 +141,66 @@ class DesktopServiceTests(unittest.TestCase):
             _, document = configure.load_pending(root, data)
             self.assertEqual(document['projects'][0]['platforms'][0]['options']['app_id'], '87654321')
             self.assertEqual((qq / 'temporary-gateway-file').read_bytes(), b'preserved')
+
+    def test_back_to_robot_instructions_preserves_corrected_gateway_directory(self):
+        import configure
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data, qq = root / 'data', root / 'data-qq'
+            (root / 'tools').mkdir()
+            (root / 'tools/pairing_agent.py').touch()
+            gateway = root / 'gateway.exe'
+            gateway.touch()
+            service = SetupService(root, data, gateway)
+            configure.prepare(root, data, qq, '12345678', 'incorrect-example', False)
+            qq.mkdir()
+            (qq / 'previous').write_bytes(b'keep')
+            self.assertEqual(service.edit_credentials()['step'], 2)
+            service.prepare()
+            service.robot_ready()
+            with patch('setup_process.PairingGateway'), patch('setup_process.wait_gateway_ready'):
+                try:
+                    service.begin({'appId': '87654321', 'appSecret': 'replacement-example'})
+                finally:
+                    service.close()
+            pending, document = configure.load_pending(root, data)
+            self.assertNotEqual(Path(pending['cc_data']), qq)
+            self.assertEqual(document['projects'][0]['platforms'][0]['options']['app_id'], '87654321')
+            self.assertEqual((qq / 'previous').read_bytes(), b'keep')
+
+    def test_reconnect_replaces_disconnected_pairing_gateway_and_waits_for_fresh_ready(self):
+        import configure
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / 'data'
+            config = configure.prepare(root, data, root / 'qq', '12345678', 'offline-example', False)
+            before = config.read_bytes()
+            service = SetupService(root, data, root / 'gateway.exe')
+            service.child = old = Mock()
+            old.poll.return_value = None
+            log = data / 'logs/setup-gateway.log'
+            log.parent.mkdir(exist_ok=True)
+            log.write_bytes(b'level=INFO msg="qqbot: gateway READY"\nlevel=WARN msg="qqbot: disconnected"\n')
+            offset = log.stat().st_size
+
+            def launch(*args, **kwargs):
+                old.close.assert_called_once()
+                kwargs['log'].write(b'level=INFO msg="qqbot: gateway READY"\n')
+                kwargs['log'].flush()
+                child = Mock()
+                child.poll.return_value = None
+                return child
+
+            try:
+                with self.assertRaisesRegex(ValueError, 'pairing_ready_required'):
+                    service.complete({'openId': 'owner_example', 'confirmed': True})
+                self.assertFalse((data / 'settings.json').exists())
+                with patch('setup_process.PairingGateway', side_effect=launch):
+                    self.assertTrue(service.begin({})['ready'])
+                    self.assertEqual(service.log_offset, offset)
+                self.assertEqual(config.read_bytes(), before)
+            finally:
+                service.close()
 
     def test_notification_projection_never_includes_body_or_fake_timeline(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -228,7 +228,9 @@ class DesktopBridge:
                     if time.monotonic() >= deadline:
                         raise BridgeError('formal_qq_connection_pending')
                     time.sleep(0.25)
-            return {"setup": self.setup.advance(params.get("step"))}
+            # The start_runtime snapshot may predate QQ READY. The wizard
+            # doesn't poll while open and the hooks step can be skipped.
+            return {"setup": self.setup.advance(params.get("step")), "snapshot": self.snapshot()}
         if command == 'edit_pairing':
             candidate = self.configuration.candidate
             state = (candidate or self.setup).edit_credentials()
@@ -362,6 +364,8 @@ class DesktopBridge:
         if command == "patch_preferences":
             return {"preferences": self._patch_preferences(params)}
         if command == "install_hooks":
+            if not (self.codex_home / "config.toml").is_file():
+                raise BridgeError("codex_config_missing")
             install_hooks(self.codex_home, self._cli_path(), data_dir=self.data_dir)
             return {"snapshot": self.snapshot()}
         if command == "recover_setup":

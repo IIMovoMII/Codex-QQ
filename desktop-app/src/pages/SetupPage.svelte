@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app } from '../app/state.svelte';
-  import { execute } from '../bridge/client';
-  import type { Command } from '../bridge/contracts';
+  import { execute, readSetup } from '../bridge/client';
+  import type { Command, SetupState } from '../bridge/contracts';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import PageHeader from '../components/PageHeader.svelte';
@@ -9,7 +9,12 @@
   import Toggle from '../components/Toggle.svelte';
   import PhoneTest from '../components/PhoneTest.svelte';
   let { onconfirm, onopen }: { onconfirm: (kind: string) => void; onopen: (page: 'overview' | 'help') => void } = $props();
-  let step = $state(app.preview ? 0 : Math.min(app.setup.step, 7));
+  function initialStep() {
+    if (app.preview) return 0;
+    if (app.setup.phase === 'configured' && app.setup.step < 8 && app.snapshot.runtime !== 'ready') return 5;
+    return Math.min(app.setup.step, 7);
+  }
+  let step = $state(initialStep());
   let appId = $state('');
   let secret = $state('');
   let revealSecret = $state(false);
@@ -18,6 +23,8 @@
   let sandbox = $state(false);
   let busy = $state(false);
   let error = $state('');
+  let retryRuntime = $state(false);
+  let pairingUnverified = $state(false);
   let revealHelp = $state(false);
   let autoStart = $state(app.snapshot.startup);
   let content: HTMLDivElement;
@@ -35,19 +42,72 @@
   const currentGroup = $derived(step === 0 ? 0 : step === 1 ? 1 : step <= 3 ? 2 : step === 4 ? 3 : 4);
   const labels = ['检查并准备', '我已准备好', '保存并连接', '重新连接', '确认绑定', '启动助手', '安装提醒钩子', '进入概览'];
 
+  function applyStep(setup: SetupState) {
+    app.setup = setup;
+    pairingUnverified = false;
+    step = Math.min(setup.step, 7);
+    if (step !== 4) {
+      openId = '';
+      permission = false;
+      revealHelp = false;
+    }
+  }
+
+  function pairingFailure(setup: SetupState) {
+    applyStep(setup);
+    if (setup.phase === 'new') return '未能保存凭据。请检查数据目录是否可写、是否已有配置，再重新填写密钥。';
+    if (setup.phase === 'pairing' && !setup.ready) return 'QQ 连接未就绪。请核对网络、凭据和沙箱设置，再重新连接。';
+    if (setup.phase === 'configured') return '已读取到绑定记录，请先核对授权身份。';
+    return '未能确认绑定进度，请稍后继续并检查本机诊断。';
+  }
+
+  // While the user is in QQ waiting for an OpenID, a disconnect must be
+  // recoverable without first entering an identity. Never auto-reconnect.
+  $effect(() => {
+    if (app.preview || step !== 4 || busy) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function checkPairing() {
+      try {
+        const setup = await readSetup();
+        if (!active) return;
+        pairingUnverified = false;
+        if (!setup.ready) error = pairingFailure(setup);
+      } catch {
+        if (active) pairingUnverified = true;
+      }
+      if (active) timer = setTimeout(checkPairing, 5000);
+    }
+    timer = setTimeout(checkPairing, 5000);
+    return () => { active = false; clearTimeout(timer); };
+  });
+
   async function perform(command: Command, params: Record<string, unknown> = {}) {
     if (busy) return false;
     busy = true; error = '';
     try {
       const result = await execute(command, params);
       if (result.status !== 'confirmed') {
-        error = result.errorCode === 'formal_qq_connection_pending' ? '正式 QQ 连接尚未就绪。请检查网络后重试，绑定已保留。' : result.errorCode === 'setup_step_failed_check_diagnostics'
-          ? '当前步骤未完成。请核对机器人凭据、沙箱成员和网络；已提交进度保留，可稍后继续。'
-          : '操作尚未确认（' + result.operationId + '）。请先核对结果，不要重复提交。';
+        if (result.errorCode === 'setup_step_failed_check_diagnostics' &&
+            (command === 'begin_pairing' || command === 'complete_binding')) {
+          error = pairingFailure(await readSetup());
+        } else if (result.errorCode === 'formal_qq_connection_pending') {
+          retryRuntime = true;
+          error = '正式 QQ 连接超时，绑定已保留。请检查网络后重启助手和 QQ 网关。';
+        } else if (result.errorCode === 'codex_config_missing') {
+          error = '未找到 Codex 配置文件。请先打开 Codex Desktop 完成初始化，或选择“稍后设置提醒”。';
+        } else if (result.errorCode === 'runtime_not_ready' || result.errorCode === 'runtime_start_failed') {
+          step = 5;
+          error = '助手尚未就绪。请检查运行状态后再启动，原绑定已保留。';
+        } else if (command === 'prepare_files') {
+          error = '准备未完成。请检查安装文件、磁盘空间和数据目录写入权限。';
+        } else {
+          error = '操作尚未确认（' + result.operationId + '）。请先核对结果，不要重复提交。';
+        }
         return false;
       }
       if (result.data?.snapshot) app.applySnapshot(result.data.snapshot);
-      if (result.data?.setup) { app.setup = result.data.setup; step = Math.min(result.data.setup.step, 7); }
+      if (result.data?.setup) applyStep(result.data.setup);
       return true;
     } catch {
       error = '无法确认本机服务结果。重新打开后将读取已保存进度；不要重复提交。';
@@ -62,10 +122,10 @@
       if (step === 2 && (!/^\d{5,30}$/.test(appId.trim()) || secret.trim().length < 8)) {
         error = '请输入有效的机器人 AppID 和 AppSecret。'; return;
       }
-      const params = step === 2 ? { appId: appId.trim(), appSecret: secret, sandbox } : {};
+      const params = step === 2 ? { appId: appId.trim(), appSecret: secret.trim(), sandbox } : {};
+      secret = ''; revealSecret = false;
       step = 3;
       const ok = await perform('begin_pairing', params);
-      secret = '';
       if (ok && app.preview) step = 4;
     } else if (step === 4) {
       if (!/^[A-Za-z0-9_-]{8,128}$/.test(openId.trim()) || /^\d+$/.test(openId.trim()) || !permission) {
@@ -86,7 +146,8 @@
         else if (app.setup.step === 8) onopen('overview');
       }
     } else if (step === 5) {
-      if (await perform('start_runtime')) {
+      if (await perform(retryRuntime ? 'restart_runtime' : 'start_runtime')) {
+        retryRuntime = false;
         if (app.preview) { app.snapshot.runtime = 'ready'; app.snapshot.qq = 'ready'; app.snapshot.qqApi = 'ready'; step = 6; }
         else await perform('advance_setup', { step: 6 });
       }
@@ -116,7 +177,7 @@
   }
   function back() { if (!busy && step <= 2 && step > 0) { step--; error = ''; } }
   async function editCredentials() {
-    secret = ''; openId = ''; revealSecret = false;
+    secret = ''; openId = ''; revealSecret = false; permission = false;
     if (app.preview) step = 2;
     else await perform('edit_pairing');
   }
@@ -173,7 +234,11 @@
       <Button variant="ghost" disabled={busy} onclick={() => void editCredentials()}>返回修改凭据</Button>
     {:else if step === 4}
       <h2 class="setup-title">绑定你的 QQ</h2><p class="setup-subtitle">只允许你指定的 QQ 身份控制这台电脑。</p>
-      <div class="surface binding-status"><span class="status-dot success"></span><span>本次 QQ 连接已就绪</span></div>
+      <div class="surface binding-status">
+        <span class="status-dot {pairingUnverified ? 'warning' : 'success'}"></span>
+        <span>{pairingUnverified ? '暂时无法核对 QQ 连接，正在重新检查' : '本次 QQ 连接已就绪'}</span>
+        <button class="text-button" disabled={busy} onclick={() => void editCredentials()}>返回修改凭据</button>
+      </div>
       <section class="surface bind-card"><span class="bind-number">1</span><div><h3>用自己的 QQ 私聊机器人</h3><p>发送下面的指令，获取你的身份标识。</p><div class="command-field"><strong>绑定</strong><Button variant="ghost" icon="copy" onclick={() => void copy()}>复制指令</Button></div></div></section>
       <section class="surface bind-card"><span class="bind-number">2</span><div><h3>填写机器人返回的 OpenID</h3><label class="visually-hidden" for="openid">机器人返回的 OpenID</label><input id="openid" bind:value={openId} autocomplete="off" spellcheck="false" placeholder="粘贴机器人返回的 OpenID"/><small>填写 OpenID，而非 QQ 号码。</small><label class="checkbox-row"><input type="checkbox" bind:checked={permission}/><span>只允许这个 QQ 身份控制本机</span></label><button class="binding-help" aria-expanded={revealHelp} onclick={() => revealHelp = !revealHelp}>找不到 OpenID？ <Icon name={revealHelp ? 'down' : 'right'} size={16}/></button>{#if revealHelp}<p class="help-inline">确认在本人 QQ 私聊已配置的机器人发送“绑定”，并已添加测试成员。不要填写 QQ 号或引用他人的身份。</p>{/if}</div></section>
     {:else if step === 5}
@@ -207,7 +272,9 @@
       {#if busy}<span class="muted small" role="status">正在处理，请等待确认…</span>{/if}
       <div class="row">
         {#if step > 0 && step < 3}<Button disabled={busy} onclick={back}>上一步</Button>{/if}
-        <Button variant="primary" loading={busy} onclick={() => void forward()}>{labels[step]}</Button>
+        <Button variant="primary" loading={busy} disabled={step === 4 && pairingUnverified} onclick={() => void forward()}>
+          {step === 5 && retryRuntime ? '重启助手并重试' : labels[step]}
+        </Button>
       </div>
     </div>
   </footer>
@@ -236,6 +303,7 @@
   .credential-form small { color: var(--muted); }
   .credential-form .text-button { justify-self: end; }
   .binding-status { display: flex; align-items: center; gap: 12px; padding: 14px var(--inset); }
+  .binding-status .text-button { margin-left: auto; flex-shrink: 0; }
   .bind-card { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 15px; padding: var(--inset); margin-top: 12px; }
   .bind-card h3 { margin-bottom: 7px; }
   .bind-card p, .bind-card small { color: var(--muted); margin-bottom: 10px; }

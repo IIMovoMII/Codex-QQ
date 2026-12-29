@@ -24,6 +24,21 @@ class SetupService:
         import configure
         return configure
 
+    def _view(self):
+        try:
+            view = json.loads((self.data / "state/setup-view.json").read_text(encoding="utf-8"))
+            return view if isinstance(view, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_new_step(self, step):
+        # Editing credentials allocates a fresh gateway directory. Revisiting
+        # the instructions must not point a retry back at the retired gateway.
+        view = self._view()
+        view["step"] = step
+        atomic_write_json(self.data / "state/setup-view.json", view)
+        return self.state()
+
     def state(self):
         c = self._configure()
         if (self.data / 'setup-reset.json').exists():
@@ -34,16 +49,11 @@ class SetupService:
                 return {"phase": "recover", "step": 3, "ready": False}
             ready = self.connection_ready()
             return {"phase": "pairing", "step": 4 if ready else 3, "ready": ready}
+        view = self._view()
         if (self.data / "settings.json").exists():
-            try:
-                step = json.loads((self.data / "state/setup-view.json").read_text())["step"]
-            except (OSError, ValueError, KeyError):
-                step = 8  # Existing users are never forced through first-use binding.
+            step = view.get("step", 8)  # Existing users are never forced through first-use binding.
             return {"phase": "configured", "step": step if step in (5, 6, 7, 8) else 5, "ready": False}
-        try:
-            step = json.loads((self.data / "state/setup-view.json").read_text())["step"]
-        except (OSError, ValueError, KeyError):
-            step = 0
+        step = view.get("step", 0)
         return {"phase": "new", "step": step if step in (1, 2) else 0, "ready": False}
 
     def _acquire(self):
@@ -73,14 +83,13 @@ class SetupService:
             os.fsync(probe.fileno())
         state = self.state()
         if state["phase"] == "new":
-            atomic_write_json(self.data / "state/setup-view.json", {"step": 1})
-        return self.state()
+            return self._save_new_step(1)
+        return state
 
     def robot_ready(self):
         if self.state()["phase"] != "new":
             raise ValueError("setup_phase_changed")
-        atomic_write_json(self.data / "state/setup-view.json", {"step": 2})
-        return self.state()
+        return self._save_new_step(2)
 
     def edit_credentials(self):
         self.close()
@@ -98,9 +107,14 @@ class SetupService:
         if (self.data / "settings.json").exists():
             self.close()
             raise ValueError("existing_binding_preserved")
-        if self.child is not None and self.child.poll() is None:
-            return self.state()
         try:
+            if self.child is not None:
+                if self.connection_ready():
+                    return self.state()
+                # A disconnected process can still be alive. A manual retry
+                # needs a new launch and a READY after the new log offset.
+                self.child.close()
+                self.child = None
             c.recover_setup(self.root, self.data)
             if not (self.data / "setup-pending.json").exists():
                 app_id, secret = params.get("appId", ""), params.get("appSecret", "")
@@ -112,7 +126,7 @@ class SetupService:
                 cc_data = self.cc_data or self.data.parent / ("CodexCC" if self.data.name == "CodexDesktopWeixin"
                                                else self.data.name + "-qq")
                 try:
-                    corrected = Path(json.loads((self.data / 'state/setup-view.json').read_text())['ccData'])
+                    corrected = Path(self._view()['ccData'])
                     if corrected.is_absolute() and re.fullmatch(r'QQSetup-[0-9a-f]{12}', corrected.name):
                         cc_data = corrected
                 except (OSError, ValueError, KeyError, TypeError):

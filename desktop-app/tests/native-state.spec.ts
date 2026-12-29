@@ -160,14 +160,16 @@ test('current Codex tools show a connection while quote control and queuing rema
   await expect(page.getByText('暂不可用', { exact: true })).toHaveCount(0);
 });
 
-for (const known of [true, false]) {
-  test(`native update check preserves ${known ? 'definite failure' : 'uncertain result'} without automatic retry`, async ({ page }) => {
-    await page.addInitScript(({ known }) => {
+for (const mode of ['definite failure', 'uncertain result', 'wait for idle'] as const) {
+  test(`native update handles ${mode} without automatic retry`, async ({ page }) => {
+    await page.addInitScript(mode => {
       const globals = window as unknown as Record<string, unknown>;
       const snapshot = { revision: 1, observedAt: new Date().toISOString(), runtime: 'ready', codex: 'ready',
         qq: 'ready', configured: true, appId: '987654321', identity: '•••• TST9', sandbox: true,
         hooks: 'missing', startup: false, startupVerified: false, receivedByUser: false };
       globals.__updateChecks = 0;
+      globals.__downloads = 0;
+      globals.__installs = 0;
       globals.__TAURI_INTERNALS__ = {
         transformCallback: () => 1,
         invoke: async (command: string, args: { request?: { command?: string; requestId?: string } }) => {
@@ -180,17 +182,45 @@ for (const known of [true, false]) {
             operationId: request.requestId, data: { deliveries: [], total: 0 } };
           if (command === 'app_update' && request?.command === 'check_update') {
             globals.__updateChecks = Number(globals.__updateChecks) + 1;
+            if (mode === 'wait for idle') return { status: 'confirmed', preview: false, operationId: request.requestId,
+              data: { update: { status: 'available', version: '2.0.0' } } };
+            const known = mode === 'definite failure';
             return { status: known ? 'confirmed' : 'unknown', preview: false, operationId: request.requestId,
               ...(known ? { errorCode: 'update_feed_unavailable', data: { update: { status: 'failure' } } } : {}) };
+          }
+          if (command === 'app_update' && request?.command === 'download_update') {
+            globals.__downloads = Number(globals.__downloads) + 1;
+            return { status: 'confirmed', preview: false, operationId: request.requestId };
+          }
+          if (command === 'app_update' && request?.command === 'apply_update') {
+            globals.__installs = Number(globals.__installs) + 1;
+            return { preview: false, operationId: request.requestId, ...(globals.__installs === 1
+              ? { status: 'unknown', errorCode: 'update_wait_for_idle' } : { status: 'confirmed' }) };
           }
           throw new Error('unavailable');
         },
       };
-    }, { known });
+    }, mode);
     await page.goto('/#/updates');
     await page.getByRole('button', { name: '检查更新', exact: true }).click();
     await expect(page.getByText('最近检查：尚未检查', { exact: true })).toHaveCount(0);
-    if (known) {
+    if (mode === 'wait for idle') {
+      await page.getByRole('button', { name: '下载更新', exact: true }).click();
+      const install = async () => {
+        await page.getByRole('button', { name: '重启助手并安装…' }).click();
+        await page.getByRole('button', { name: '重启并安装', exact: true }).click();
+      };
+      await install();
+      await expect(page.getByText(/暂未开始安装/).first()).toBeVisible();
+      await expect(page.getByText('签名已验证', { exact: true })).toBeVisible();
+      await expect(page.getByText('更新结果未确认', { exact: true })).toHaveCount(0);
+      await install();
+      await expect(page.getByRole('button', { name: '正在安装', exact: true })).toBeDisabled();
+      expect(await page.evaluate(() => {
+        const globals = window as unknown as Record<string, unknown>;
+        return [globals.__downloads, globals.__installs];
+      })).toEqual([1, 2]);
+    } else if (mode === 'definite failure') {
       await expect(page.getByRole('heading', { name: '检查更新失败', exact: true })).toBeVisible();
       await expect(page.getByText('暂时无法获取更新信息，请检查网络后重新检查。')).toBeVisible();
       await expect(page.getByText('本次没有下载或安装更新，助手可以继续使用。', { exact: false })).toBeVisible();

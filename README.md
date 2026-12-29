@@ -7,7 +7,7 @@
 Windows 助手在托盘监听 **Codex Desktop**。任务完成、出错或需要你决定时，它会发消息到指定 QQ 会话。
 
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)](docs/install.md)
-[![桌面应用](https://img.shields.io/badge/桌面应用-1.1.0-0078D4)](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.0)
+[![桌面应用](https://img.shields.io/badge/桌面应用-1.1.1-0078D4)](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.1)
 [![检查](https://github.com/IIMovoMII/Codex-QQ/actions/workflows/check.yml/badge.svg)](https://github.com/IIMovoMII/Codex-QQ/actions/workflows/check.yml)
 [![配套网关](https://img.shields.io/github/v/release/IIMovoMII/Codex-QQ?filter=v%2A&label=配套网关)](https://github.com/IIMovoMII/Codex-QQ/releases)
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -68,13 +68,13 @@ Windows 助手在托盘监听 **Codex Desktop**。任务完成、出错或需要
 
 ### 桌面应用
 
-**1.1.0** 的概览分别显示任务提醒和引用回复是否可用。点“待核对”排查未收到的通知，打开“QQ 指令”查看六种场景下要引用哪条消息、发什么内容。[查看操作手册](docs/usage.md)
+**1.1.1** 修复首次配置中断后的恢复流程。等待绑定时断线可重新连接，绑定后选“稍后继续”可从概览接着设置。正式连接超时时，可重启助手和网关，无需重新绑定。[查看操作手册](docs/usage.md)
 
 安装包内置 Python 和配套网关，使用 Windows WebView2；日常运行无需 Node、开发服务器或单独安装 Python。
 
-1.0.3 用户可在“更新”页升级。1.0.2 及更早版本请退出托盘中的 QQ 助手，再用新版 EXE 覆盖安装一次。升级保留已有绑定和数据。新版的更新入口在“设置 → 更新”。
+1.1.0 用户可在“设置 → 更新”升级，1.0.3 用户可从侧栏“更新”升级。1.0.2 及更早版本请等任务和通知投递结束，从托盘退出 QQ 助手，再运行新版 EXE 覆盖安装一次。升级保留已有绑定和数据。
 
-[下载 1.1.0 中文安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.0/CodexQQ-Setup-1.1.0-windows-x64.exe) · [发行说明与校验文件](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.0) · [安装指南](docs/install.md) · [桌面开发说明](desktop-app/README.md)
+[下载 1.1.1 中文安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.1/CodexQQ-Setup-1.1.1-windows-x64.exe) · [发行说明与校验文件](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.1) · [安装指南](docs/install.md) · [桌面开发说明](desktop-app/README.md)
 
 ### 一句话安装
 

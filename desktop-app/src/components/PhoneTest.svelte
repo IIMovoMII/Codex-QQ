@@ -31,7 +31,7 @@
       {:else}请先检查助手和 QQ 连接。{/if}
     </p>
   </div>
-  {#if app.receiptUncertain}
+  {#if app.receiptUncertain || (app.page === 'setup' && !canTest && !awaiting && !received)}
     <Button onclick={() => void app.refresh()} loading={app.pending.includes('check_connections')}>刷新状态</Button>
   {:else if awaiting}
     <Button variant="primary" loading={app.pending.includes('record_user_confirmation')} onclick={confirmReceipt}>{app.preview ? '模拟手机收到' : '我已在手机收到'}</Button>

@@ -1,4 +1,4 @@
-import type { Command, CommandResult, Preferences, Snapshot } from './contracts';
+import type { Command, CommandResult, Preferences, SetupState, Snapshot } from './contracts';
 
 export const isNative = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -24,6 +24,12 @@ export async function readSnapshot(): Promise<{ snapshot: Snapshot; preferences:
   const value = await invoke<{ snapshot: Snapshot; preferences: Preferences }>('app_snapshot');
   if (!value?.snapshot || !value?.preferences) throw new Error('本机状态快照格式无效。');
   return value;
+}
+
+export async function readSetup(): Promise<SetupState> {
+  const result = await execute('get_setup_state');
+  if (result.status !== 'confirmed' || !result.data?.setup) throw new Error('setup_progress_unavailable');
+  return result.data.setup;
 }
 
 export async function windowAction(action: 'minimize' | 'toggleMaximize' | 'close') {
