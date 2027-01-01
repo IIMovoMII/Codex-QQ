@@ -21,6 +21,7 @@ Python 模块默认位于 `src/codex_desktop_weixin/`。
 | 项目归属、列表与搜索 | `project_catalog.py`、`control_catalog.py`、`metadata.py` |
 | 引用、原生控制与文案 | `control_router.py`、`qq_desktop_bridge.py`、`control_backend.py`、`native_app_tools.py`；[动作参考](docs/reply-action-reference.md) |
 | 桌面应用与接管 | `desktop-app/`、`desktop_bridge.py`、`desktop_migration.py`；本机状态查 `PROJECT_STATUS.md` |
+| 安装等待与更新占用 | [更新和回退](docs/development.md#桌面更新与回退) · `update_guard.py`、`desktop_update.py`、`package_install.py`、`desktop-app/src-tauri/src/updates.rs` |
 | 网关、构建与发布 | `vendor/cc-connect/`、`tools/`、`.github/workflows/`；[开发说明](docs/development.md) |
 | 用户操作与故障 | [使用说明](docs/usage.md)、[常见问题](docs/troubleshooting.md) |
 

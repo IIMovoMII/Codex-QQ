@@ -38,6 +38,12 @@ py -3 -X utf8 -m unittest discover -s tests -p "test_smoke.py" -v
 
 CI 覆盖 Python 3.11/3.13 和固定网关构建；单元测试不用真实 QQ 或模型。首次安装无需开发全量测试。分别记录自动测试、正式服务就绪、QQ 聊天正文实收、Windows 实际登录启动；不把其中一种当作全部成功。
 
+## 桌面更新与回退
+
+- 安装入口在“设置 → 更新”。一次性等待只存在于当前进程，绑定版本与签名标识。复查返回后再次核对取消状态，安装入口重新检查空闲并验签，再登记安装意图。检查覆盖原生队列和旧连接，状态不明时停止安装。
+- 安装准备阶段保留现有备份。安装器通过健康检查且事务提交后，在同一安装锁内验证最新回退文件、旧清单与恢复程序，按清单逐项整理。未知内容、回滚现场和重定向目录保留。应用内安装的临时 EXE 另按已完成的安装回执核对。
+- 回归覆盖 [空闲检查](../tests/test_update_guard.py)、[清理边界](../tests/test_update_storage.py)、[安装恢复](../tests/test_desktop_package_install.py)、[更新回执](../tests/test_desktop_update.py) 和 [Edge 操作](../desktop-app/tests/update.spec.ts)。真机验收要分别记录更新发现、下载验签、拦截、安装重启、绑定保留和服务恢复。手动覆盖只验证安装器路径。
+
 ## 网关与发布
 
 固定基线依次应用 metadata、delivery、minimal-build、security、group 补丁；保留原消息/引用/重连边界、持久引用索引、主动通知发送及真实投递错误。仅构建 ACP/QQ，校验来源、哈希、BUILD_INFO 和能力，不能只看版本号。群聊精确限定群/成员，身份查询不授权，权限按钮绑定操作者。基线与许可见[第三方声明](../THIRD_PARTY_NOTICES.md)。

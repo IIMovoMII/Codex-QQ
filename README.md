@@ -7,7 +7,7 @@
 Windows 助手在托盘监听 **Codex Desktop**。任务完成、出错或需要你决定时，它会发消息到指定 QQ 会话。
 
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)](docs/install.md)
-[![桌面应用](https://img.shields.io/badge/桌面应用-1.1.3-0078D4)](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.3)
+[![桌面应用](https://img.shields.io/badge/桌面应用-1.1.4-0078D4)](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.4)
 [![检查](https://github.com/IIMovoMII/Codex-QQ/actions/workflows/check.yml/badge.svg)](https://github.com/IIMovoMII/Codex-QQ/actions/workflows/check.yml)
 [![配套网关](https://img.shields.io/github/v/release/IIMovoMII/Codex-QQ?filter=v%2A&label=配套网关)](https://github.com/IIMovoMII/Codex-QQ/releases)
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -68,13 +68,13 @@ Windows 助手在托盘监听 **Codex Desktop**。任务完成、出错或需要
 
 ### 桌面应用
 
-**1.1.3** 修复 QQ 回执把已有项目显示成「无项目」的问题，并补全项目列表及项目内的对话和搜索结果。[查看操作手册](docs/usage.md)
+**1.1.4** 在更新页显示等待原因、活动任务数量和可识别的项目名。可以只让这一次更新等到空闲再装，也可以查看下载占用和[清理旧安装文件](docs/install.md#管理更新占用)。
 
 安装包内置 Python 和配套网关，使用 Windows WebView2；日常运行无需 Node、开发服务器或单独安装 Python。
 
-**已有安装**　打开“设置 → 更新”，点击“检查更新”。等任务和通知投递结束后再安装，原有绑定和设置会保留。[升级步骤](docs/install.md#更新桌面应用) · [更新遇到问题](docs/troubleshooting.md#应用内无法更新)
+**已有安装**　打开“设置 → 更新”，点击“检查更新”。升级会保留绑定和设置。安装前的检查由当前运行的助手执行，新选项在升级后生效。[升级步骤](docs/install.md#更新桌面应用) · [更新遇到问题](docs/troubleshooting.md#应用内无法更新)
 
-[下载 1.1.3 中文安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.3/CodexQQ-Setup-1.1.3-windows-x64.exe) · [发行说明与校验文件](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.3) · [安装指南](docs/install.md) · [桌面开发说明](desktop-app/README.md)
+[下载 1.1.4 中文安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.4/CodexQQ-Setup-1.1.4-windows-x64.exe) · [发行说明与校验文件](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.4) · [安装指南](docs/install.md) · [桌面开发说明](desktop-app/README.md)
 
 ### 一句话安装
 
