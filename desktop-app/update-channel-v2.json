@@ -1,11 +1,11 @@
 {
-  "version": "1.1.1",
-  "notes": "## Codex QQ 助手 1.1.1\n\n首次配置可以从中断处继续。等待绑定时断线可重新连接，已绑定的用户无需重新输入密钥。\n\n### 本次修复\n\n- 凭据未保存时回到输入页。修改凭据或重新连接后，需重新填写 OpenID 并确认本人授权。\n- 绑定后选择“稍后继续”，可从概览继续配置。正式连接超时时，可直接重启助手和网关。\n- 缺少 Codex 配置文件时，向导会说明如何初始化或跳过提醒。跳过后按最新连接状态显示收信测试入口。\n- 从本版起，若任务或通知尚未处理完，更新会保留已验证的安装包。保持助手运行，空闲后可直接重试。\n\n### 下载和升级\n\nWindows 10/11 x64 请下载 **CodexQQ-Setup-1.1.1-windows-x64.exe**。安装包内置 Python 和配套 QQ 网关。\n\n- 1.1.0 请打开“设置 → 更新”，1.0.3 请打开侧栏“更新”。\n- 1.0.2 及更早版本请等任务和通知投递结束，从托盘退出 QQ 助手，运行新版 EXE 覆盖安装一次。升级保留已有绑定与运行数据。\n\n可用 SHA256SUMS.txt 核对下载。随附应用更新签名、依赖清单和许可证。安装包未使用 Windows Authenticode 代码签名。\n",
-  "pub_date": "2026-12-29T16:55:17.257476+00:00",
+  "version": "1.1.2",
+  "notes": "## Codex QQ 助手 1.1.2\n\n修复部分新版 Codex Desktop 已连接，但更新时始终无法核实任务状态的问题。\n\n- 使用本机接口读取任务状态，兼容未加载的历史对话，同时检查旧版和新版队列。\n- 检查过程中任务列表、连接或待发通知发生变化时，暂缓安装。请在任务结束、通知投递完成后重试。\n\n### 如何升级\n\n1.1.1 及更早版本安装前仍使用旧检查。若已验签却提示暂未开始安装，请保存工作，等任务和通知投递结束，正常退出 Codex Desktop 后在 QQ 助手中重试。也可退出 QQ 助手，运行正式 EXE 原位升级。保留已有绑定和设置。\n\nWindows 10/11 x64 请下载 **CodexQQ-Setup-1.1.2-windows-x64.exe**。可用 SHA256SUMS.txt 核对下载。提供应用更新签名，未使用 Windows Authenticode 代码签名。\n",
+  "pub_date": "2027-01-01T07:13:30.037787+00:00",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTU2dLZ0U5VnNGcjEzc2NsRlJJS1BaYkFLSk56WVhYN1NvSUpCTk9Va0wxRjRmTU9LdWpTTWxBYVE0SXRIcWVCS0xERlp2TDBhcU5OemVjVERLL096MUttY1JHSEtoVHdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTYzMjkxCWZpbGU6Q29kZXggUVEg5Yqp5omLXzEuMS4xX3g2NC1zZXR1cC5leGUJdmVyc2lvbjoxLjEuMQpEUnBaZmVtRVRZYXYrbDE3VUFHSTY1aEwvVTNPSjA5enVDdU0rVUlES2x5a1Y1ODZxT0F2ZXdkMlkrc1g0elZyQmRRb01QS1NJeFlHWHlNTy9COExCZz09Cg==",
-      "url": "https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.1/CodexQQ-Setup-1.1.1-windows-x64.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTU2dLZ0U5VnNGcjZ4KzhsQlllbTdsSXhqS3FXL0JSc3hmUW80R3BUcitlK1BQV2pyZkRUa2J6bHBDQTdiWlhSb1BwK0dHbzkzbGEwMnI2dGdZMjFPdlZvYTN2YUJMTEFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Nzg3NjAwCWZpbGU6Q29kZXggUVEg5Yqp5omLXzEuMS4yX3g2NC1zZXR1cC5leGUJdmVyc2lvbjoxLjEuMgp1QnlUOGFmdGwvZlJEWEdwbWJhb1pKZE55V2FoS1ZtN2VXczQxcDM1V2VhUzVMY01yektQRFp6RklmVnR0WEJvUUQ2dnJ5YkpocEkrKzlPNll5MjRDQT09Cg==",
+      "url": "https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.2/CodexQQ-Setup-1.1.2-windows-x64.exe"
     }
   }
 }

@@ -2,7 +2,7 @@
 
 Tauri 2 原生宿主、Svelte 5 界面、随包 Python 与固定 QQ 网关。原生版不需要 Node、Python 开发环境或浏览器开发服务器。所有密钥、QQ 绑定与运行数据留在本机。
 
-普通用户可按安装指南完成首次配置或覆盖升级。[1.1.1 中文安装包](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.1) · [安装指南](../docs/install.md)
+普通用户可按安装指南完成首次配置或覆盖升级。[1.1.2 中文安装包](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.2) · [安装指南](../docs/install.md)
 
 ## 开发
 
