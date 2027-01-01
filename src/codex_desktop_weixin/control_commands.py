@@ -492,7 +492,13 @@ class ActionCommands:
 
     @staticmethod
     def _project_identity(row: dict | None) -> dict:
-        return {k: (row or {}).get(k) for k in ('project_id', 'project_name')}
+        # A directory match alone cannot establish a formal project ID.
+        if row and row.get('project_inferred'):
+            return {'project_id': None, 'project_name': None, 'directory_project': row['project_id']}
+        identity = {k: (row or {}).get(k) for k in ('project_id', 'project_name')}
+        if row and row.get('project_unknown'):
+            identity['project_unknown'] = True
+        return identity
 
     def _find_request(self, data: dict, state: dict) -> dict | None:
         if data.get('connection') != self.connection or state.get('owner_id') != data['owner_id']:

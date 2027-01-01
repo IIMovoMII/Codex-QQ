@@ -176,9 +176,13 @@ class DesktopMonitor:
     def _emit(self, notifications: list[Notification]) -> None:
         for notification in notifications:
             metadata = self.metadata.resolve(notification.session_id)
-            label = metadata.title or notification.project_name
+            label = metadata.title or ("" if metadata.project_name else notification.project_name)
+            prefix = f"［{metadata.project_name}］" if metadata.project_name else ""
             if label:
-                notification = replace(notification, title=f"【{label}】{notification.title}")
+                prefix += f"【{label}】"
+            if prefix:
+                notification = replace(notification, title=prefix + notification.title,
+                                       project_name=metadata.project_name or notification.project_name)
             self.notifier.emit(notification)
             if sys.stdout is None:  # pythonw has no console; durable logs remain.
                 continue

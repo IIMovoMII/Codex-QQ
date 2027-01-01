@@ -13,6 +13,21 @@ from control_catalog import LocalCatalog
 
 
 class CatalogTests(unittest.TestCase):
+    def test_sqlite_queue_alone_does_not_require_the_old_map(self):
+        from test_submission_receipts import QueueFixture, THREAD_A, QUEUE
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = LocalCatalog(Path(tmp))
+            catalog.global_path.write_text('{}')
+            with self.assertRaises(ValueError):
+                catalog.saved_queue(THREAD_A)
+            QueueFixture(catalog.queue_path)
+            self.assertEqual([v["id"] for v in catalog.saved_queue(THREAD_A)], [QUEUE])
+            catalog.global_path.unlink()
+            self.assertEqual([v["id"] for v in catalog.saved_queue(THREAD_A)], [QUEUE])
+            catalog.global_path.write_text('{"queued-follow-ups": null}')
+            with self.assertRaises(ValueError):
+                catalog.saved_queue(THREAD_A)
+
     def test_resolve_thread_id_only_maps_proven_split_rollout_suffix(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

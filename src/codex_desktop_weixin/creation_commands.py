@@ -102,7 +102,11 @@ class CreationCommands:
         if row is None:
             row = {'id': ident, 'name': result.get('title') or data['title'] or '新对话（标题待刷新）',
                    'project_name': data['project']['name'] if data['project']['id'] else None}
-        elif row.get('project_id') != data['project']['id']:
+        elif row.get('project_inferred') or row.get('project_unknown'):
+            # A directory match cannot confirm or override the native target.
+            row = {**row, 'project_name': data['project']['name'], 'project_unknown': False}
+            result = {**result, 'reply': result['reply'] + '\n显示的是所选项目，本地归属待同步。请勿重复创建。'}
+        elif data['project']['id'] not in (row.get('project_id'), row.get('project_backend_id', row.get('project_id'))):
             result = {**result, 'state': 'unknown', 'reply': f'新对话已创建，ID={ident}；本地目录的 project_id={row.get("project_id")} 与所选 project_id={data["project"]["id"]} 不一致。首条任务可能已开始，请核对该对话所属项目，不要重复创建。'}
         body = self.r.catalog.label(row) + '\n' + result['reply']
         settings = result.get('settings')

@@ -109,6 +109,14 @@ class CommandTests(unittest.TestCase):
             self.assertIn('没有确认源对话空闲且最近一轮已完成', self.send('分支', quote=card))
         self.assertEqual(self.backend.forked, [])
 
+    def test_inferred_label_cannot_replace_explicit_fork_identity(self):
+        row = self.controller.catalog.rows[THREAD_B]
+        row.update(project_id='explicit')
+        confirm = self.send('分支', quote=self.send('/use ' + THREAD_B))
+        row['project_inferred'] = True
+        self.assertIn('源对话项目归属已从', self.send('确认分支', quote=confirm))
+        self.assertEqual(self.backend.forked, [])
+
     def test_changed_source_project_rejects_confirmation_without_fork(self):
         confirm = self.send('分支', quote=self.send('/use ' + THREAD_B))
         self.controller.catalog.rows[THREAD_B]['project_name'] = '改了归属'

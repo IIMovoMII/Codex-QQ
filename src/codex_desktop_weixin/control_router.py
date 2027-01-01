@@ -282,6 +282,7 @@ class ControlRouter:
         return {
             'id': thread_id,
             'name': '原对话',
+            'project_unknown': True,
             'project_id': None,
             'project_name': None,
             'cwd': None,

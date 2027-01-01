@@ -73,6 +73,25 @@ class CreationTests(unittest.TestCase):
         self.assertEqual(self.calls, [(CHILD, '继续')])
         self.assertNotIn(CHILD, source)
 
+    def test_creation_respects_native_projectless_choice_and_backend_alias(self):
+        create = self.backend.create_thread
+        def inferred(*args):
+            result = create(*args)
+            self.controller.catalog.rows[CHILD].update(project_inferred=True, project_name='工作目录', project_id='unrelated')
+            return result
+        with patch.object(self.backend, 'create_thread', side_effect=inferred):
+            reply = self.send('确认创建', quote=self.wizard(index='1')[-1])
+        self.assertIn('［无项目］', reply)
+        self.assertIn('归属待同步', reply)
+        def mapped(*args):
+            result = create(*args)
+            self.controller.catalog.rows[CHILD].update(project_id='legacy', project_backend_id='project-a')
+            return result
+        with patch.object(self.backend, 'create_thread', side_effect=mapped):
+            reply = self.send('确认创建', quote=self.wizard()[-1])
+        self.assertNotIn('不一致', reply)
+        self.assertIn('［甲］', reply)
+
     def test_same_confirmation_and_multiple_prompt_cards_create_only_once(self):
         _, _, entry, confirm = self.wizard()
         another = self.send('修改后的首条任务', quote=entry)
