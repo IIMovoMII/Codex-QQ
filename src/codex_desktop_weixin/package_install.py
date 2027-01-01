@@ -11,6 +11,8 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import stat
 import shutil
 import subprocess
 import sys
@@ -120,6 +122,46 @@ def serialized(method):
             return method(self, *args, **kwargs)
     return call
 
+def regular(path, *, directory=False):
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    return kind(info.st_mode) and not (getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def checked_json(path):
+    if not regular(path) or path.stat().st_size > 1024 * 1024:
+        raise ValueError('install_record_invalid')
+    value = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(value, dict):
+        raise ValueError('install_record_invalid')
+    return value
+
+
+def verified_tree(root, expected):
+    """Refuse extra entries, redirects, missing files or changed content."""
+    directories = {p.as_posix() for name in expected for p in PurePosixPath(name).parents}
+    files = []
+    folders = []
+
+    def visit(folder):
+        if not regular(folder, directory=True):
+            raise ValueError('backup_redirected')
+        for path in folder.iterdir():
+            name = path.relative_to(root).as_posix()
+            if name in directories:
+                visit(path)
+            elif name in expected and regular(path) and sha(path) == expected[name]:
+                files.append(path)
+            else:
+                raise ValueError('backup_unrecognized')
+        folders.append(folder)
+
+    visit(root)
+    if len(files) != len(expected):
+        raise ValueError('backup_incomplete')
+    return files, folders
+
+
 class InstallTransaction:
     def __init__(self, target: Path, state_root: Path | None = None):
         if target.is_symlink() or getattr(target, 'is_junction', lambda: False)():
@@ -129,6 +171,7 @@ class InstallTransaction:
             raise ValueError('install_root_invalid')
         ident = hashlib.sha256(os.path.normcase(str(self.target)).encode('utf-8')).hexdigest()[:24]
         base = state_root or Path(os.environ['LOCALAPPDATA']) / 'CodexQQInstaller'
+        self.state_root = base.absolute()
         self.base = base.resolve() / ident
         self.marker = self.base / 'transaction.json'
 
@@ -156,15 +199,18 @@ class InstallTransaction:
 
     def read(self):
         value = json.loads(self.marker.read_text(encoding='utf-8'))
-        if value.get('target') != str(self.target) or value.get('version') != 1:
+        if not isinstance(value, dict) or value.get('target') != str(self.target) or value.get('version') != 1:
             raise ValueError('install_journal_invalid')
         ident = value.get('id', '')
-        if len(ident) != 32 or any(c not in '0123456789abcdef' for c in ident):
+        if not isinstance(ident, str) or len(ident) != 32 or any(c not in '0123456789abcdef' for c in ident):
             raise ValueError('install_journal_invalid')
         return value, self.base / ('backup-' + ident)
 
     @serialized
     def prepare(self, incoming: Path, bootstrap: Path, installer_pid: int, *, watch=True):
+        if any((p.exists() or p.is_symlink()) and not regular(p, directory=True)
+               for p in (self.state_root, self.base)):
+            raise ValueError('install_state_redirected')
         if self.marker.exists():
             previous, _ = self.read()
             if previous['stage'] == 'prepared':
@@ -206,7 +252,6 @@ class InstallTransaction:
         value['installerCreated'] = identity[0] if identity else None
         atomic(backup / 'record.json', value)
         atomic(self.marker, value)
-        self.prune_backups(ident)
         if watch:
             self.watcher = subprocess.Popen([str(worker / 'python/python.exe'), '-I', '-B', str(worker / 'maintenance.py'),
                               'watch', str(self.target), '--transaction-id', ident], stdin=subprocess.DEVNULL,
@@ -214,21 +259,122 @@ class InstallTransaction:
                              creationflags=0x08000000 if os.name == 'nt' else 0)
         return value
 
-    def prune_backups(self, current):
-        candidates = []
-        for directory in self.base.glob('backup-*'):
-            if directory.is_symlink() or getattr(directory, 'is_junction', lambda: False)(): continue
-            try:
-                record = json.loads((directory / 'record.json').read_text(encoding='utf-8'))
-                if (record.get('target') == str(self.target) and record.get('version') == 1
-                        and directory.name == 'backup-' + record.get('id', '')
-                        and len(record.get('id', '')) == 32 and record['id'] != current):
-                    candidates.append(directory)
-            except (OSError, ValueError, TypeError):
+    def _backup(self, folder, installed):
+        # Legacy record.json stays prepared. Verify against the next program
+        # in the chain, including the independent recovery worker.
+        if not regular(folder, directory=True):
+            raise ValueError('invalid_backup')
+        path = folder / 'record.json'
+        record = checked_json(path)
+        ident = record.get('id')
+        if (not isinstance(ident, str) or not re.fullmatch('[0-9a-f]{32}', ident)
+                or folder.name != 'backup-' + ident or record.get('version') != 1
+                or record.get('target') != str(self.target) or record.get('stage') != 'prepared'
+                or record.get('incomingVersion') != installed['version']
+                or not isinstance(record.get('before'), dict) or 'recoveryError' in record
+                or not isinstance(record.get('registry'), dict) or not isinstance(record.get('files'), list)
+                or not isinstance(record.get('installerPid'), int) or not 0 < record['installerPid'] <= 0xffffffff
+                or not isinstance(record.get('preparedAt'), (int, float))
+                or not 0 < record['preparedAt'] < float('inf')
+                or record.get('incomingFiles') != sorted(set(installed['files']) | set(EXTRAS))):
+            raise ValueError('invalid_backup_record')
+        before = record['before']
+        payload = folder / 'files'
+        if before:
+            if MAIN not in before or 'build-manifest.json' not in before:
+                raise ValueError('missing_rollback')
+            if not regular(payload, directory=True):
+                raise ValueError('backup_redirected')
+            previous = checked_json(payload / 'build-manifest.json')
+        else:
+            # Fresh installs contain only the bootstrap, with no older program.
+            previous = {'version': '', 'files': {}}
+        resources = previous['files']
+        if (not isinstance(resources, dict) or (before and not resources) or len(resources) > 2048
+                or not isinstance(previous.get('version'), str)
+                or record['files'] != sorted(set(resources) | set(record['incomingFiles']))
+                or not set(before).issubset(set(resources) | set(EXTRAS))
+                or any(before.get(key) != value for key, value in resources.items())):
+            raise ValueError('invalid_rollback')
+        expected = {'record.json': sha(path), **{'files/' + k: v for k, v in before.items()}}
+        expected.update({'worker/' + k: v for k, v in installed['files'].items() if k.startswith('python/')})
+        expected['worker/maintenance.py'] = installed['files']['backend/codex_desktop_weixin/package_install.py']
+        files, folders = verified_tree(folder, expected)
+        return record, previous, files, folders
+
+    @serialized
+    def backup_usage(self, *, clean=False):
+        result = dict(retainedBytes=0, reclaimableBytes=0, cleanedBytes=0, protected=0)
+        if not self.base.exists():
+            return result
+        if not regular(self.state_root, directory=True) or not regular(self.base, directory=True):
+            raise ValueError('invalid_backup_root')
+        current = checked_json(self.marker)
+        value, latest = self.read()
+        if (current != value or value.get('stage') != 'committed'
+                or not isinstance(value.get('committedAt'), (int, float))
+                or not isinstance(value.get('preparedAt'), (int, float))
+                or not 0 < value['preparedAt'] <= value['committedAt'] < float('inf')):
+            return {**result, 'protected': 1}
+        installed = checked_json(self.target / 'build-manifest.json')
+        errors = (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError)
+        try:
+            record, successor, files, _ = self._backup(latest, installed)
+            if ({**record, 'stage': 'committed', 'committedAt': value['committedAt']} != value
+                    or not regular(self.target / MAIN)):
+                raise ValueError('invalid_commit')
+            if not record['before']:
+                return result
+            result['retainedBytes'] = sum(p.stat().st_size for p in files)
+        except errors:
+            return {**result, 'protected': 1}
+        older = []
+        for folder in self.base.glob('backup-*'):
+            if folder == latest:
                 continue
-        for directory in sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)[2:]:
-            try: shutil.rmtree(directory)
-            except OSError: pass  # A closing recovery worker can still hold its interpreter.
+            try:
+                if not regular(folder, directory=True):
+                    raise ValueError('redirected')
+                stamp = checked_json(folder / 'record.json')['preparedAt']
+                if not isinstance(stamp, (int, float)) or not 0 < stamp < value['preparedAt']:
+                    raise ValueError('date_unknown')
+                older.append((stamp, folder))
+            except errors:
+                result['protected'] += 1
+        removable = []
+        for stamp, folder in sorted(older, reverse=True):
+            try:
+                old, predecessor, files, folders = self._backup(folder, successor)
+                if old['preparedAt'] != stamp:
+                    raise ValueError('record_changed')
+                identity = installer_identity(old['installerPid'])
+                if identity and identity[1] and old.get('installerCreated') in (None, identity[0]):
+                    raise ValueError('installer_running')
+                size = sum(p.stat().st_size for p in files)
+                removable.append((files, folders, size))
+                result['reclaimableBytes'] += size
+                successor = predecessor
+            except errors:
+                result['protected'] += 1
+        # Oldest first. Never recursively delete a wildcard tree.
+        if clean:
+            for files, folders, size in reversed(removable):
+                result['reclaimableBytes'] -= size
+                try:
+                    if any(not regular(p, directory=True) for p in folders):
+                        raise ValueError('redirected')
+                    for path in files:
+                        if not regular(path):
+                            raise ValueError('redirected')
+                        length = path.stat().st_size
+                        path.unlink()
+                        result['cleanedBytes'] += length
+                    for folder in folders:
+                        folder.rmdir()
+                except errors:
+                    result['protected'] += 1
+                    break
+        return result
 
     @serialized
     def commit(self):
@@ -241,6 +387,11 @@ class InstallTransaction:
         value['stage'] = 'committed'
         value['committedAt'] = time.time()
         atomic(self.marker, value)
+        # Cleanup cannot invalidate a durable, health-checked commit.
+        try:
+            self.backup_usage(clean=True)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            pass
 
     @serialized
     def rollback(self, expected_id=None):
@@ -273,6 +424,9 @@ class InstallTransaction:
         value['stage'] = 'rolled_back'
         value['rolledBackAt'] = time.time()
         atomic(self.marker, value)
+        # The next install will replace the main journal. Keep failed attempts
+        # distinguishable from legacy committed snapshots after that point.
+        atomic(backup / 'record.json', value)
 
     def watch(self, transaction_id=None):
         value, _ = self.read()

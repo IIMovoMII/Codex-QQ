@@ -101,3 +101,27 @@ class UpdateGuardTests(unittest.TestCase):
         pending.parent.mkdir(parents=True)
         pending.write_text('{}')
         self.assertEqual(self.check()['reason'], 'delivery_pending')
+
+    def test_activity_reports_only_counts_and_local_project_labels(self):
+        self.rows.return_value = [{'id': k} for k in ('one', 'two', 'three', 'four')]
+        with sqlite3.connect(self.catalog.path) as db:
+            db.execute('CREATE TABLE threads(id TEXT, cwd TEXT, title TEXT)')
+            db.executemany("INSERT INTO threads VALUES (?, ?, 'private task')",
+                           [(k, r'C:\local\private') for k in ('one', 'two', 'three')])
+        db.close()
+        self.catalog.global_path.write_text(json.dumps({'local-projects': {
+            'project': {'name': 'Example', 'rootPaths': [r'C:\local\private'], 'id': 'project'}}}))
+        self.read.side_effect = [self.task('active'), self.task('active'), self.task(), self.task('unknown')]
+        self.assertEqual(self.check(), dict(allowed=False, reason='task_active', count=2,
+                                            projects=['Example'], uncertain=1))
+
+    def test_unknown_limit_timeout_and_queue_never_install(self):
+        self.rows.return_value = [{'id': 'sample'}] * 201
+        self.assertEqual(self.check()['reason'], 'task_limit')
+        self.rows.return_value = [{'id': 'sample'}]
+        with patch('update_guard.time.monotonic', side_effect=[0, 13]):
+            self.assertEqual(self.check()['reason'], 'task_timeout')
+        with patch('update_guard._native_queue_count', side_effect=[0, 2]):
+            self.assertEqual(self.check(), dict(allowed=False, reason='task_queued', count=2))
+        (self.root / 'setup-pending.json').touch()
+        self.assertEqual(self.check()['reason'], 'configuration_pending')

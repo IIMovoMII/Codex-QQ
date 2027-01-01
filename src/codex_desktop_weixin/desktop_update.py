@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 import re
 import time
+import tempfile
 from pathlib import Path
 
-from package_install import InstallTransaction
+from package_install import InstallTransaction, regular, sha
 from runtime_io import atomic_write_json
 
 class UpdateReceipt:
@@ -34,7 +35,7 @@ class UpdateReceipt:
         if self.path.stat().st_size > 8192:
             raise ValueError('update_receipt_invalid')
         value = json.loads(self.path.read_text(encoding='utf-8'))
-        if not isinstance(value.get('operationId'), str) or not 1 <= len(value['operationId']) <= 128:
+        if not isinstance(value, dict) or not isinstance(value.get('operationId'), str) or not 1 <= len(value['operationId']) <= 128:
             raise ValueError('update_receipt_invalid')
         return value
 
@@ -54,6 +55,49 @@ class UpdateReceipt:
             raise ValueError('update_operation_mismatch')
         self.finish(value, 'failed', 'update_install_not_confirmed')
 
+    def storage(self, *, clean=False):
+        tx = InstallTransaction(self.root)
+        with tx.lock():
+            result = tx.backup_usage(clean=clean)
+            result['temporaryBytes'] = 0
+            if not self.path.is_file() or not regular(self.path):
+                return result
+            value = self.read()
+            version = value.get('targetVersion')
+            if (value.get('status') != 'installed' or not isinstance(version, str)
+                    or not re.fullmatch(r'\d+\.\d+\.\d+', version)):
+                return result
+            if not tx.marker.exists() or not regular(tx.marker):
+                return result
+            transaction, _ = tx.read()
+            if (transaction['stage'] != 'committed' or transaction['incomingVersion'] != version
+                    or transaction['preparedAt'] < value['preparedAt']):
+                return result
+            folder = Path(tempfile.gettempdir())
+            if not regular(folder, directory=True):
+                return result
+            prefix = f'Codex QQ 助手-{version}'
+            for directory in folder.glob(prefix + '-updater-*'):
+                if not re.fullmatch(re.escape(prefix) + r'-updater-[A-Za-z0-9]{6}', directory.name):
+                    continue
+                package = directory / (prefix + '-installer.exe')
+                try:
+                    if (not regular(directory, directory=True) or list(directory.iterdir()) != [package]
+                            or not regular(package) or package.stat().st_size > 200 * 1024 * 1024
+                            or sha(package) != value['sha256']):
+                        continue
+                    size = package.stat().st_size
+                    if clean:
+                        package.unlink()
+                        result['cleanedBytes'] += size
+                        directory.rmdir()
+                    else:
+                        result['temporaryBytes'] += size
+                        result['reclaimableBytes'] += size
+                except OSError:
+                    result['protected'] += 1
+            return result
+
     def reconcile(self):
         if not self.path.exists():
             return
@@ -71,5 +115,9 @@ class UpdateReceipt:
             return
         if manifest.get('version') == value['targetVersion'] and transaction['stage'] == 'committed':
             self.finish(value, 'installed')
+            try:
+                self.storage(clean=True)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                pass  # A locked installer can be reclaimed later from Settings.
         elif manifest.get('version') == value['sourceVersion'] and transaction['stage'] == 'rolled_back':
             self.finish(value, 'rolled_back', 'update_rolled_back')

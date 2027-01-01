@@ -50,7 +50,7 @@ SUPPORTED_COMMANDS = frozenset({
     "begin_pairing", "cancel_pairing", "recover_setup", "run_checks",
     "check_update", "download_update", "apply_update", "begin_update", "fail_update", "shutdown", "get_operation",
     "get_setup_state", "robot_ready", "advance_setup", "edit_pairing", "list_notifications", "list_logs",
-    "export_diagnostics", "open_codex", "open_known_folder", "open_allowed_url", "begin_rebind", "host_ready", "get_update_guard",
+    "export_diagnostics", "open_codex", "open_known_folder", "open_allowed_url", "begin_rebind", "host_ready", "get_update_guard", "get_update_storage", "clean_update_storage",
 })
 
 DEFAULT_PREFERENCES: dict[str, Any] = {
@@ -119,7 +119,7 @@ class DesktopBridge:
         except BridgeError as error:
             return {"status": "unknown", "preview": False, "errorCode": error.code}
 
-        mutation = command not in {"get_snapshot", "check_connections", "run_checks", "get_operation", "get_setup_state", "list_notifications", "list_logs", "shutdown", "get_update_guard"}
+        mutation = command not in {"get_snapshot", "check_connections", "run_checks", "get_operation", "get_setup_state", "list_notifications", "list_logs", "shutdown", "get_update_guard", "get_update_storage"}
         try:
             cached = self.operations.begin(request_id, command, params) if mutation else self._replies.get(request_id)
         except (OperationConflict, OSError, ValueError, sqlite3.Error) as error:
@@ -161,6 +161,10 @@ class DesktopBridge:
         if command == 'fail_update':
             self.update_receipt.fail(params.get('operationId'))
             return {'update': {'status': 'failed'}}
+        if command in ("get_update_storage", "clean_update_storage"):
+            if not self.packaged:
+                raise BridgeError("installed_application_required")
+            return {"storage": self.update_receipt.storage(clean=command == "clean_update_storage")}
         if command == "get_update_guard":
             from update_guard import can_update
             return {"guard": can_update(self.data_dir, self.codex_home, self.operations)}

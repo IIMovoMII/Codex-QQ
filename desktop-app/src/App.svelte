@@ -42,6 +42,8 @@
       'test-message': { title: '发送 QQ 测试消息', body: app.preview ? '仅模拟发送和确认步骤，不会联系真实机器人。' : '将向已配置的 QQ 通知会话发送一条消息。请先核对机器人和接收会话。', action: '发送测试消息', icon: 'send', command: 'send_test_message' },
       rebind: { title: '更换 QQ 绑定', body: `当前授权身份：${app.snapshot.identity}。继续会进入身份核验；新绑定完成前保留现有身份。`, action: '进入绑定核验', icon: 'users' },
       'repair-startup': { title: '修复本应用启动项', body: '先核验 Windows 系统视角的启动命令、启用状态和应用路径。不会修改其他程序的启动项。', action: '核验并修复', icon: 'power', command: 'repair_startup' },
+      'wait-update': { title: '仅本次空闲时安装', body: '助手会定期复查，确认空闲后自动重启助手并安装 v' + app.update.version + '。退出助手或重新检查更新会取消等待，长期偏好不变。', action: '开始等待', icon: 'refresh' },
+      'clean-update': { title: '清理旧更新文件', body: '只删除核对通过的旧程序备份和安装临时文件。最近回退副本、当前下载、QQ 绑定和通知记录都会保留。', action: '确认清理', icon: 'package' },
       'apply-update': { title: '重启助手并安装更新', body: '更新只替换 Codex QQ 助手及随包网关，不关闭 Codex Desktop。', action: '重启并安装', icon: 'download', command: 'apply_update' },
       'reset-window': { title: '重置窗口布局', body: '窗口位置、尺寸和侧栏状态将恢复默认值。其他偏好不变。', action: '恢复默认布局', icon: 'reset' },
       export: { title: '保存脱敏诊断包', body: '内容范围：组件检查结果与最近最多 100 条已分类的助手生命周期记录。不会包含凭据、QQ 正文、对话历史或个人路径；仅保存到本机。', action: '保存诊断包', icon: 'file', command: 'export_diagnostics' },
@@ -92,7 +94,9 @@
     }
     if (!config.command) {
       activeOverlay = '';
-      if (kind === 'rebind') {
+      if (kind === 'wait-update') app.waitOnce();
+      else if (kind === 'clean-update') await app.loadStorage(true);
+      else if (kind === 'rebind') {
         if (app.preview || await app.run('begin_rebind')) navigate('setup');
       }
       else if (kind === 'reset-window') { await resetWindow(); app.notify(app.preview ? '预览没有原生窗口可重置。' : '窗口已恢复默认布局。'); }
@@ -139,7 +143,7 @@
         else if (kind === 'repair-startup') app.notify(app.preview ? '预览完成；Windows 自启项没有被修改。' : '已回读系统启动项；登录启动效果尚待实际核验。');
         else if (kind === 'export' && app.preview) app.notify('设计预览没有保存诊断包。');
         else if (kind === 'apply-update') app.notify(app.preview ? '预览已展示更新完成状态；没有安装文件。' : '助手更新操作已返回。');
-      } else if (app.error) activeOverlay = '';
+      } else if (app.error || kind === 'apply-update') activeOverlay = '';
     } finally { working = false; }
   }
 
@@ -176,8 +180,11 @@
       void app.automaticUpdateTick();
     });
     const poll = setInterval(() => {
-      if (isNative && app.loaded && !document.hidden && !app.pending.length && app.page !== 'setup') void app.refresh(true);
-      void app.automaticUpdateTick();
+      if (activeOverlay || working) return;
+      void app.automaticUpdateTick().then(() => {
+        if (isNative && app.loaded && !document.hidden && !app.pending.length && app.page !== 'setup'
+            && app.update.status !== 'installing') void app.refresh(true);
+      });
     }, 15000);
     const openExternal = (event: MouseEvent) => {
       const anchor = (event.target as Element).closest('a[href]') as HTMLAnchorElement | null;
@@ -284,7 +291,7 @@
         <p>{confirmation.body}</p>
         {#if activeOverlay === 'test-message'}<div class="test-message-preview"><span class="muted small">测试正文</span><strong>Codex-QQ 连接测试</strong><small>机器人 AppID · {app.snapshot.appId || '未读取'}　{app.snapshot.sandbox ? '沙箱' : '正式环境'}</small></div>{/if}
         {#if activeOverlay === 'install-hooks'}<div class="hook-confirm-lines"><span><Icon name="check" size={15}/>合并本程序的提醒钩子</span><span><Icon name="check" size={15}/>仅启用 Codex hooks 功能</span><span><Icon name="info" size={15}/>保留其他 Codex 配置</span></div>{/if}
-        {#if activeOverlay === 'apply-update'}<div class="note-banner"><Icon name="info" size={17}/><span>{app.preview ? '浏览器设计预览不会下载或替换文件。' : '仅安装已验证签名的更新；后台未空闲时将等待。'}</span></div>{/if}
+        {#if activeOverlay === 'apply-update'}<div class="note-banner"><Icon name="info" size={17}/><span>{app.preview ? '浏览器设计预览不会下载或替换文件。' : '安装前会再次检查。若暂时无法安装，你可以选择空闲时再安装。'}</span></div>{/if}
       </div>
       {#snippet footer()}<Button variant="secondary" disabled={working} onclick={closeOverlay}>取消</Button><Button variant={activeOverlay === 'stop' || activeOverlay === 'exit' ? 'danger' : 'primary'} loading={working} onclick={() => void act()}>{confirmation.action}</Button>{/snippet}
     </Overlay>

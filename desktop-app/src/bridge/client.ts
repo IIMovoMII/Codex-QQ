@@ -7,7 +7,7 @@ export async function execute(command: Command, params: Record<string, unknown> 
   const requestId = crypto.randomUUID();
   if (isNative) {
     const { invoke } = await import('@tauri-apps/api/core');
-    const endpoint = ['check_update','download_update','cancel_update','apply_update'].includes(command) ? 'app_update' : 'app_request';
+    const endpoint = ['check_update','download_update','cancel_update','apply_update','discard_update'].includes(command) ? 'app_update' : 'app_request';
     const reply = await invoke<CommandResult>(endpoint, { request: { version: 1, requestId, command, params } });
     if (!reply || !reply.operationId || !['confirmed', 'unknown'].includes(reply.status) || reply.preview !== false) {
       throw new Error('后台回执无法核对，请查看诊断。');

@@ -1,5 +1,5 @@
 import { execute, isNative, readSetup, readSnapshot } from '../bridge/client';
-import type { Command, Page, Preferences, Scenario, Snapshot, SetupState } from '../bridge/contracts';
+import type { UpdateGuard, UpdateStorage, Command, Page, Preferences, Scenario, Snapshot, SetupState } from '../bridge/contracts';
 import { applyNativeTheme } from '../bridge/client';
 import { deliveriesFor, snapshotFor } from '../preview/fixtures';
 
@@ -28,6 +28,11 @@ const nativeInitial: Snapshot = { revision: 0, observedAt: '', runtime: 'unknown
   qq: 'unknown', configured: false, appId: '', sandbox: false, identity: '', hooks: 'unknown',
   startup: false, startupVerified: false, receivedByUser: false };
 
+export function formatSize(bytes: number) {
+  if (!bytes) return '0 B';
+  return bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KiB' : (bytes / 1048576).toFixed(1) + ' MiB';
+}
+
 class AppState {
   page = $state<Page>('overview');
   subroute = $state('');
@@ -49,6 +54,15 @@ class AppState {
   toastWarning = $state(false);
   error = $state('');
   update = $state({ status: 'unchecked', version: '', notes: '', lastCheck: '尚未检查', operationId: '', progress: 0, errorCode: '', unknownFailure: true });
+  waitingFor = $state('');
+  packageId = $state('');
+  downloadBytes = $state(0);
+  blocker = $state<UpdateGuard>();
+  storage = $state<UpdateStorage>();
+  storageBusy = $state(false);
+  private paused = false;
+  private generation = 0;
+  private polling = false;
   private updateBusy = false;
   private nextUpdateCheck = 0;
   private nextIdleCheck = 0;
@@ -118,6 +132,10 @@ class AppState {
     }
   }
   preference<K extends keyof Preferences>(key: K, value: Preferences[K]) {
+    if (key === 'automaticUpdates') {
+      this.cancelWait();
+      this.paused = false;
+    }
     this.preferences[key] = value;
     if (!isNative) {
       try { localStorage.setItem(storageKey, JSON.stringify(this.preferences)); }
@@ -141,15 +159,24 @@ class AppState {
     if (this.pending.includes(command)) return false;
     this.pending = [...this.pending, command];
     this.error = '';
-    if (command === 'apply_update') this.update.status = 'installing';
+    if (command === 'apply_update') {
+      this.generation++;
+      this.update.status = 'installing';
+      params = { packageId: this.packageId };
+    }
     try {
       const result = await execute(command, params);
       if (command === 'apply_update') {
         this.update.operationId = result.operationId;
-        // The idle check runs before the updater takes the verified download.
-        if (result.status !== 'confirmed') {
-          this.update.status = result.errorCode === 'update_wait_for_idle' ? 'verified' : 'failure';
+        const value = result.data?.update;
+        if (value?.status === 'waiting' || result.errorCode === 'update_wait_for_idle') {
+          this.update.status = 'verified';
+          this.blocker = value?.guard || { allowed: false };
+          return false;
         }
+        this.cancelWait();
+        this.blocker = undefined;
+        if (result.status !== 'confirmed') this.update.status = 'failure';
       }
       const missingSnapshot = !result.preview && (
         (command === 'check_connections' && !result.data?.snapshot) ||
@@ -160,8 +187,6 @@ class AppState {
         this.invalidateConnections(command);
         if (result.errorCode === 'codex_config_missing') {
           this.error = '未找到 Codex 配置文件。请先打开 Codex Desktop 完成初始化，再安装提醒钩子。';
-        } else if (result.errorCode === 'update_wait_for_idle') {
-          this.error = '暂未开始安装：有活动任务、待发通知或尚未核实的状态。请稍后再试。';
         } else {
           this.error = `操作结果尚未确认（${result.operationId}），请先核对。`;
         }
@@ -188,7 +213,7 @@ class AppState {
       return true;
     } catch {
       this.invalidateConnections(command);
-      if (command === 'apply_update') this.update.status = 'failure';
+      if (command === 'apply_update') { this.cancelWait(); this.update.status = 'failure'; }
       this.error = '当前无法连接本机服务，操作结果尚未确认。请先查看诊断。';
       return false;
     } finally { this.pending = this.pending.filter(item => item !== command); }
@@ -237,6 +262,10 @@ class AppState {
   async checkAppUpdate() {
     if (this.updateBusy || ['downloading', 'installing'].includes(this.update.status)) return;
     this.updateBusy = true;
+    this.cancelWait();
+    this.blocker = undefined;
+    this.paused = false;
+    this.error = '';
     this.update.status = 'checking';
     this.update.operationId = '';
     this.update.errorCode = '';
@@ -251,6 +280,8 @@ class AppState {
       if (result.status !== 'confirmed' || !value) { this.update.status = 'failure'; return; }
       this.update.unknownFailure = false;
       this.update.status = value.status;
+      this.downloadBytes = value.bytes || 0;
+      this.packageId = value.packageId || '';
       this.update.version = value.version || '';
       this.update.notes = value.notes || '';
     } catch { this.update.status = 'failure'; }
@@ -258,30 +289,86 @@ class AppState {
   }
   async downloadAppUpdate() {
     if (this.updateBusy || this.update.status !== 'available') return;
+    this.paused = false;
     this.updateBusy = true; this.update.status = 'downloading'; this.update.progress = 0;
     this.update.errorCode = ''; this.update.unknownFailure = true;
     try {
       const result = await execute('download_update');
       this.update.operationId = result.operationId;
       this.update.status = result.status === 'confirmed' ? 'verified' : result.errorCode === 'update_download_cancelled' ? 'available' : 'failure';
-      if (this.update.status === 'verified') this.update.progress = 100;
+      if (this.update.status === 'verified') {
+        this.packageId = result.data?.update?.packageId || this.packageId;
+        this.downloadBytes = result.data?.update?.bytes || 0;
+        this.update.progress = 100;
+      } else this.paused = true;
     } catch { this.update.status = 'failure'; }
     finally { this.updateBusy = false; }
   }
-  async automaticUpdateTick() {
-    if (!isNative || !this.loaded || !this.snapshot.configured || this.snapshot.migrationRequired
-        || this.page === 'setup' || this.pending.length || this.updateBusy) return;
-    if ((this.preferences.checkUpdates || this.preferences.automaticUpdates)
-        && this.update.status === 'unchecked' && Date.now() >= this.nextUpdateCheck) await this.checkAppUpdate();
-    if (!this.preferences.automaticUpdates) return;
-    if (this.update.status === 'available') await this.downloadAppUpdate();
-    if (this.update.status !== 'verified' || Date.now() < this.nextIdleCheck) return;
-    this.nextIdleCheck = Date.now() + 60000;
+  async loadStorage(clean = false) {
+    if (!isNative || this.storageBusy || this.update.status === 'installing') return;
+    this.storageBusy = true;
     try {
-      const result = await execute('get_update_guard');
-      if (result.status !== 'confirmed' || result.data?.guard?.allowed !== true) return;
-      await this.run('apply_update');
+      const reply = await execute(clean ? 'clean_update_storage' : 'get_update_storage');
+      this.storage = reply.status === 'confirmed' ? reply.data?.storage : undefined;
+      if (clean) this.notify(this.storage ? '已清理 ' + formatSize(this.storage.cleanedBytes) : '清理结果未确认，请重新查看占用。', !this.storage);
+    } catch { this.storage = undefined; }
+    finally { this.storageBusy = false; }
+  }
+  async discardUpdate() {
+    if (this.update.status !== 'verified' || this.updateBusy) return;
+    this.cancelWait();
+    this.paused = true;
+    this.updateBusy = true;
+    this.update.status = 'discarding';
+    try {
+      const reply = await execute('discard_update');
+      if (reply.status !== 'confirmed') throw new Error();
+      this.downloadBytes = 0;
+      this.update.progress = 0;
+      this.blocker = undefined;
+      this.update.status = 'available';
+      this.notify('本次下载已释放。可随时重新下载。');
     } catch { this.update.status = 'failure'; }
+    finally { this.updateBusy = false; }
+  }
+  cancelWait() {
+    this.generation++;
+    this.waitingFor = '';
+  }
+  waitOnce() {
+    if (!isNative || !this.packageId || this.update.status !== 'verified' || this.preferences.automaticUpdates) return;
+    this.waitingFor = this.packageId;
+    this.nextIdleCheck = 0;
+    void this.automaticUpdateTick();
+  }
+  private canPoll() {
+    return this.loaded && this.snapshot.configured && !this.snapshot.migrationRequired
+      && this.page !== 'setup' && !this.pending.length && !this.updateBusy;
+  }
+  async automaticUpdateTick() {
+    if (!isNative || this.polling || this.paused || !this.canPoll()) return;
+    this.polling = true;
+    try {
+      if ((this.preferences.checkUpdates || this.preferences.automaticUpdates)
+          && this.update.status === 'unchecked' && Date.now() >= this.nextUpdateCheck) await this.checkAppUpdate();
+      if (this.preferences.automaticUpdates && this.update.status === 'available') await this.downloadAppUpdate();
+      const enabled = () => this.preferences.automaticUpdates || (!!this.waitingFor && this.waitingFor === this.packageId);
+      if (!enabled() || this.update.status !== 'verified' || !this.packageId || Date.now() < this.nextIdleCheck) return;
+      this.nextIdleCheck = Date.now() + 60000;
+      const generation = this.generation;
+      const result = await execute('get_update_guard');
+      // Dropping the package or cancelling while a probe is running invalidates its result.
+      if (generation !== this.generation || !enabled() || this.update.status !== 'verified'
+          || !this.canPoll() || this.storageBusy) return;
+      const guard = result.status === 'confirmed' && result.data?.guard;
+      if (!guard || guard.allowed !== true) {
+        this.blocker = guard || { allowed: false };
+        return;
+      }
+      await this.run('apply_update');
+    } catch {
+      if (this.update.status === 'verified') this.blocker = { allowed: false };
+    } finally { this.polling = false; }
   }
   async cancelAppUpdate() {
     if (this.update.status !== 'downloading') return;

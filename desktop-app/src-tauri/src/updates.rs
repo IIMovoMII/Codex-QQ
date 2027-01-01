@@ -52,7 +52,8 @@ pub async fn app_update(
         match command {
             "check_update" => check(&app).await,
             "download_update" => download(&app).await,
-            "apply_update" => apply(&app, &id).await,
+            "discard_update" => discard(&app),
+            "apply_update" => apply(&app, &id, request["params"]["packageId"].as_str()).await,
             _ => Err("command_invalid".into()),
         }
     };
@@ -85,6 +86,21 @@ pub fn valid_source(u: &Update) -> bool {
             .path()
             .starts_with("/IIMovoMII/Codex-QQ/releases/download/app-v")
 }
+fn package_id(update: &Update) -> String {
+    format!(
+        "{}:{:x}",
+        update.version,
+        Sha256::digest(update.signature.as_bytes())
+    )
+}
+
+fn discard(app: &AppHandle) -> Result<serde_json::Value, String> {
+    let state = app.state::<Updates>();
+    let mut data = state.data.lock().map_err(|_| "update_busy")?;
+    data.bytes = None;
+    Ok(serde_json::json!({"status":"available"}))
+}
+
 async fn check(app: &AppHandle) -> Result<serde_json::Value, String> {
     let mut update = app
         .updater_builder()
@@ -108,7 +124,7 @@ async fn check(app: &AppHandle) -> Result<serde_json::Value, String> {
         if !keep {
             current.bytes = None;
         }
-        serde_json::json!({"status":if current.bytes.is_some(){"verified"}else{"available"},"version":u.version,"notes":u.body,"currentVersion":u.current_version})
+        serde_json::json!({"status":if current.bytes.is_some(){"verified"}else{"available"},"version":u.version,"packageId":package_id(u),"bytes":current.bytes.as_ref().map_or(0,Vec::len),"notes":u.body,"currentVersion":u.current_version})
     } else {
         current.bytes = None;
         serde_json::json!({"status":"latest","currentVersion":app.package_info().version.to_string()})
@@ -150,35 +166,63 @@ async fn download(app: &AppHandle) -> Result<serde_json::Value, String> {
     }
     let size = bytes.len();
     state.data.lock().map_err(|_| "update_busy")?.bytes = Some(bytes);
-    Ok(serde_json::json!({"status":"verified","version":update.version,"bytes":size}))
+    Ok(
+        serde_json::json!({"status":"verified","version":update.version,"packageId":package_id(&update),"bytes":size}),
+    )
 }
-async fn apply(app: &AppHandle, id: &str) -> Result<serde_json::Value, String> {
+async fn apply(
+    app: &AppHandle,
+    id: &str,
+    expected: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let expected = expected.ok_or("verified_download_required")?.to_owned();
     let app2 = app.clone();
     let id = id.to_owned();
     tauri::async_runtime::spawn_blocking(move || {
-        let state=app2.state::<BridgeState>();
-        let mut bridge=state.0.lock().map_err(|_|"service_busy")?;
-        let guard=bridge.request(serde_json::json!({"command":"get_update_guard","params":{}}))?;
-        if guard["data"]["guard"]["allowed"]!=true {return Err("update_wait_for_idle".into());}
-        let state=app2.state::<Updates>();
-        let (update,bytes)={
-            let mut value=state.data.lock().map_err(|_|"update_busy")?;
-            (value.update.clone().ok_or("update_check_required")?,value.bytes.take().ok_or("verified_download_required")?)
+        let state = app2.state::<BridgeState>();
+        let mut bridge = state.0.lock().map_err(|_| "service_busy")?;
+        let guard =
+            bridge.request(serde_json::json!({"command":"get_update_guard","params":{}}))?;
+        if guard["status"] != "confirmed" || guard["data"]["guard"]["allowed"] != true {
+            return Ok(serde_json::json!({"status":"waiting","guard":guard["data"]["guard"]}));
+        }
+        let state = app2.state::<Updates>();
+        let (update, bytes) = {
+            let mut value = state.data.lock().map_err(|_| "update_busy")?;
+            let update = value.update.clone().ok_or("update_check_required")?;
+            if package_id(&update) != expected {
+                return Err("verified_download_required".into());
+            }
+            (
+                update,
+                value.bytes.take().ok_or("verified_download_required")?,
+            )
         };
-        update.verify(&bytes).map_err(|_|"update_signature_failed")?;
-        let intent=bridge.request(serde_json::json!({"requestId":id,"command":"begin_update","params":{
-            "version":update.version,"sourceVersion":update.current_version,"sha256":format!("{:x}",Sha256::digest(&bytes))}}))?;
-        if intent["status"]!="confirmed" {return Err("update_intent_not_confirmed".into());}
+        update
+            .verify(&bytes)
+            .map_err(|_| "update_signature_failed")?;
+        let intent = bridge.request(serde_json::json!({
+            "requestId":id, "command":"begin_update", "params":{
+                "version":update.version, "sourceVersion":update.current_version,
+                "sha256":format!("{:x}",Sha256::digest(&bytes))
+            }
+        }))?;
+        if intent["status"] != "confirmed" {
+            return Err("update_intent_not_confirmed".into());
+        }
         bridge.shutdown();
         // Official updater re-verifies, starts NSIS and exits this process.
-        // NSIS owns program rollback; binding/data are outside that scope.
+        // NSIS owns program rollback. Binding and data remain outside it.
         if update.install(bytes).is_err() {
-            *bridge=crate::bridge::ServiceBridge::spawn(&app2);
-            let _=bridge.request(serde_json::json!({"command":"fail_update","params":{"operationId":id}}));
+            *bridge = crate::bridge::ServiceBridge::spawn(&app2);
+            let _ = bridge
+                .request(serde_json::json!({"command":"fail_update","params":{"operationId":id}}));
             return Err("update_install_not_confirmed".into());
         }
         Ok(serde_json::json!({"status":"installing"}))
-    }).await.map_err(|_|"update_task_not_confirmed".to_string())?
+    })
+    .await
+    .map_err(|_| "update_task_not_confirmed".to_string())?
 }
 
 /// Offline release verification uses the pinned key and official verifier.

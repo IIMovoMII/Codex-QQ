@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { app } from '../app/state.svelte';
+  import { app, formatSize } from '../app/state.svelte';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import SectionTabs from '../components/SectionTabs.svelte';
@@ -12,7 +12,23 @@
   const status = $derived(app.update.status);
   const progress = $derived(app.update.progress);
   const version = $derived(app.update.version);
-  const notes = $derived(app.update.notes);
+  const notes = $derived(app.update.notes.replace(/^#+\s+Codex QQ 助手[^\n]*\n*/i, '').replace(/^- /gm, '• ').trim());
+  const reason = $derived.by(() => {
+    const guard = app.blocker;
+    if (!guard) return '';
+    const count = guard.count || '';
+    const projects = guard.projects?.length ? '（' + guard.projects.join('、') + '）' : '';
+    switch (guard.reason) {
+      case 'task_active': return '有 ' + count + ' 个任务正在运行' + projects + '。' + (guard.uncertain ? '另有 ' + guard.uncertain + ' 个对话状态待确认。' : '');
+      case 'task_queued': return 'Codex 还有 ' + count + ' 条排队消息，请等队列处理完毕。';
+      case 'delivery_pending': return '还有 ' + count + ' 条通知待发送，请检查 QQ 连接。';
+      case 'configuration_pending': return '配置或绑定尚未完成，请先完成设置或恢复。';
+      case 'operation_pending': return '上次操作的结果尚未确认，请先核对助手状态。';
+      case 'task_limit': return '待核对的对话超过 200 个。请等任务和队列处理完毕，正常退出 Codex Desktop 后再试。';
+      case 'task_timeout': return '检查任务超时，请稍后重试。';
+      default: return '暂时无法确认 Codex 是否空闲，请检查连接后再试。';
+    }
+  });
   const lastCheck = $derived(app.update.lastCheck);
   const requestId = $derived(app.update.operationId);
   const currentVersion = packageInfo.version;
@@ -22,7 +38,7 @@
   const failureMessage = $derived(({ update_feed_unavailable:'暂时无法获取更新信息，请检查网络后重新检查。',
     update_configuration_invalid:'更新配置无效，请查看诊断或修复安装。',
     update_source_invalid:'更新来源未通过校验，请核对官方发行页面与诊断。' } as Record<string,string>)[app.update.errorCode] || '本次更新检查未完成，请稍后重新检查。');
-  const statusLabel = $derived(({ unchecked:'尚未检查更新',latest:'已是最新版本',checking:'正在检查更新',available:'发现新版本',downloading:'正在下载更新',verified:'签名已验证',installing:'正在安装',failure:knownCheckFailure ? '检查更新失败' : '更新结果未确认' } as Record<string,string>)[status]);
+  const statusLabel = $derived(({ discarding:'正在释放下载',unchecked:'尚未检查更新',latest:'已是最新版本',checking:'正在检查更新',available:'发现新版本',downloading:'正在下载更新',verified:'签名已验证',installing:'正在安装',failure:knownCheckFailure ? '检查更新失败' : '更新结果未确认' } as Record<string,string>)[status]);
   async function check() {
     await app.checkAppUpdate();
   }
@@ -39,6 +55,7 @@
     let dispose: (() => void) | undefined;
     let ended = false;
     if (!app.preview) {
+      void app.loadStorage();
       void import('@tauri-apps/api/event').then(({ listen }) => listen<{received:number;total?:number}>('update-progress', e => {
         app.update.progress = e.payload.total ? Math.round(e.payload.received / e.payload.total * 100) : 0;
       })).then(fn => { if (ended) fn(); else dispose = fn; });
@@ -61,13 +78,26 @@
 
   {#if status === 'available' || status === 'downloading' || status === 'verified' || status === 'installing' || status === 'failure'}
     <section class="page-section update-panel surface">
-      <div class="spread"><div><h2>{status === 'failure' ? (knownCheckFailure ? '检查更新失败' : '更新没有完成') : 'Codex QQ 助手 v' + version}</h2><p class="muted small" style="margin-top:5px">{status === 'failure' ? (knownCheckFailure ? failureMessage : '请核对网络与诊断，当前安装保持原状。') : notes || '该版本未提供发布说明。'}</p></div><Pill tone={status === 'failure' ? 'danger' : status === 'verified' ? 'success' : 'info'}>{status === 'verified' ? '签名与文件已校验' : status === 'failure' ? (knownCheckFailure ? '未开始安装' : '结果未确认') : '应用更新'}</Pill></div>
+      <div class="spread"><div><h2>{status === 'failure' ? (knownCheckFailure ? '检查更新失败' : '更新没有完成') : 'Codex QQ 助手 v' + version}</h2><p class="muted small" style="margin-top:5px">{status === 'failure' ? (knownCheckFailure ? failureMessage : '请核对网络与诊断，当前安装保持原状。') : status === 'verified' ? '安装只会重启助手，保留绑定和设置。' : '完整变更见下方发布说明。'}</p></div><Pill tone={status === 'failure' ? 'danger' : status === 'verified' ? 'success' : 'info'}>{status === 'verified' ? '签名与文件已校验' : status === 'failure' ? (knownCheckFailure ? '未开始安装' : '结果未确认') : '应用更新'}</Pill></div>
       {#if status === 'downloading'}<div class="download-state"><div class="spread"><span>下载应用更新</span><span class="muted">{progress}%</span></div><div class="progress-track" role="progressbar" aria-label="下载应用更新" aria-valuenow={progress}><div class="progress-fill" style="width:{progress}%"></div></div></div>{/if}
-      {#if status === 'verified'}<div class="note-banner"><Icon name="info" size={17}/><span>{app.preview ? '设计预览不安装更新。' : '文件已通过固定公钥验签。安装前会再次核对活动任务、待发通知和配置事务；状态不明时等待。'}</span></div>{/if}
+      {#if status === 'verified'}
+        <div class="note-banner" role="status"><Icon name="info" size={17}/>
+          <div>
+            {#if reason}<strong>暂未开始安装</strong>　{reason}{/if}
+            {#if app.waitingFor}<p>正在等待空闲，约每分钟复查一次。仅本次生效，退出助手或重新检查更新会取消等待。</p>
+            {:else if app.preferences.automaticUpdates}<p>已开启自动更新，助手将在确认空闲后重启安装。</p>
+            {:else if reason}<p>已保留验签包。可直接重试，或选择空闲时安装。</p>
+            {:else}{app.preview ? '设计预览不安装更新。' : '安装前会核对任务、排队消息、通知和配置。状态不明时暂停安装。'}{/if}
+          </div>
+        </div>
+      {/if}
       {#if status === 'failure'}<div class="error-banner"><Icon name="info" size={17}/><span>{knownCheckFailure ? '本次没有下载或安装更新，助手可以继续使用。' : '结果未知时先核对操作状态，不会自动重新下载。'}{requestId ? ` 操作编号：${requestId}` : ''}</span></div>{/if}
       <div class="update-actions">
         {#if status === 'available'}<Button variant="primary" icon="download" onclick={() => void download()}>下载更新</Button>
-        {:else if status === 'verified'}<Button variant="primary" icon="refresh" disabled={!canApply} onclick={() => onconfirm('apply-update')}>{canApply ? '重启助手并安装…' : '等待可安全安装'}</Button>
+        {:else if status === 'verified'}
+          {#if app.waitingFor}<Button variant="secondary" onclick={() => app.cancelWait()}>取消等待</Button>
+          {:else if !app.preferences.automaticUpdates && app.packageId}<Button variant="secondary" icon="refresh" onclick={() => onconfirm('wait-update')}>仅本次空闲时安装…</Button>{/if}
+          <Button variant="primary" icon="refresh" disabled={!canApply} onclick={() => onconfirm('apply-update')}>{canApply ? '重启助手并安装…' : '等待可安全安装'}</Button>
         {:else if status === 'failure'}<Button variant="secondary" onclick={() => onopen('help', 'diagnostics')}>查看诊断</Button>
         {:else if status === 'downloading'}<Button variant="secondary" onclick={() => void app.cancelAppUpdate()}>取消下载</Button>
         {:else}<Button variant="secondary" disabled>正在安装</Button>{/if}
@@ -75,6 +105,26 @@
       </div>
     </section>
   {/if}
+
+  <section class="page-section">
+    <div class="section-heading"><h2>更新占用</h2>
+      {#if !app.preview}<button class="text-button" disabled={app.storageBusy || status === 'installing'} onclick={() => void app.loadStorage()}>刷新占用</button>{/if}
+    </div>
+    <div class="surface update-panel">
+      <div class="spread"><div><strong>本次下载 · 内存</strong>
+        <p class="muted">{status === 'downloading' ? '下载中' : status === 'installing' ? '安装中' : status === 'failure' ? '请重新检查更新以确认' : formatSize(app.downloadBytes)}　退出助手后释放，关闭窗口时仍保留。</p></div>
+        {#if canApply}<Button variant="secondary" onclick={() => void app.discardUpdate()}>释放下载</Button>{/if}
+      </div>
+      <div class="divider"></div>
+      <div class="spread"><div><strong>安装文件 · 磁盘</strong>
+        {#if app.storage}
+          <p class="muted">回退副本 {formatSize(app.storage.retainedBytes)}　可清理 {formatSize(app.storage.reclaimableBytes)}</p>
+          <p class="muted">安装成功后自动整理旧副本，保留最近可用的一份。{app.storage.protected ? '有文件正在使用或归属待确认，已跳过。' : ''}</p>
+        {:else}<p class="muted">{app.preview ? '设计预览不读取磁盘。' : app.storageBusy ? '正在核对安装文件…' : '暂时无法核对占用，请刷新重试。'}</p>{/if}
+      </div>
+      <Button variant="secondary" disabled={!app.storage?.reclaimableBytes || app.storageBusy || status === 'installing'} onclick={() => onconfirm('clean-update')}>清理旧文件…</Button></div>
+    </div>
+  </section>
 
   <section class="page-section">
     <div class="section-heading"><h2>发布说明</h2><button class="text-button" onclick={() => void app.run('open_allowed_url', () => {}, { url: 'https://github.com/IIMovoMII/Codex-QQ/releases' })}>在浏览器查看 <Icon name="external" size={15}/></button></div>
@@ -101,7 +151,9 @@
   .update-versions strong { color: var(--ink-soft); font-size: 14px; }
   .update-versions .text-button { margin-left: -6px; }
   .update-panel, .release-notes { display: grid; gap: 15px; padding: var(--inset); }
-  .update-panel .spread { align-items: start; }
+  .update-panel .spread { align-items: start; flex-wrap: wrap; gap: 10px; }
+  .update-panel .spread > div { flex: 1 1 230px; min-width: 0; }
+  .note-banner, .release-notes { overflow-wrap: anywhere; }
   .update-panel :global(.pill) { flex: none; }
   .download-state { display: grid; gap: 9px; font-size: 14px; }
   .update-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }

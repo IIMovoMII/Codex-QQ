@@ -50,6 +50,19 @@ export interface Delivery {
   state: DeliveryState;
   timeline?: { time: string; label: string; icon: string }[];
 }
+export interface UpdateGuard {
+  allowed: boolean;
+  reason?: string;
+  count?: number;
+  uncertain?: number;
+  projects?: string[];
+}
+export interface UpdateStorage {
+  retainedBytes: number;
+  reclaimableBytes: number;
+  cleanedBytes: number;
+  protected: number;
+}
 export interface CommandResult {
   operationId: string;
   status: 'confirmed' | 'unknown';
@@ -65,8 +78,9 @@ export interface CommandResult {
     hasMore?: boolean;
     logs?: { time: string; level: string; component: string; text: string }[];
     exportPath?: string;
-    update?: { status: string; version?: string; currentVersion?: string; notes?: string; bytes?: number };
-    guard?: { allowed: boolean; reason?: string };
+    update?: { status: string; version?: string; currentVersion?: string; notes?: string; bytes?: number; packageId?: string; guard?: UpdateGuard };
+    guard?: UpdateGuard;
+    storage?: UpdateStorage;
   };
 }
 export interface SetupState { phase: 'new' | 'pairing' | 'configured' | 'recover'; step: number; ready: boolean; rebind?: boolean }
@@ -75,7 +89,7 @@ export type Command =
   | 'set_startup' | 'repair_startup' | 'patch_preferences' | 'install_hooks' | 'commit_config_change'
   | 'complete_binding' | 'send_test_message' | 'record_user_confirmation'
   | 'prepare_files' | 'begin_rebind' | 'begin_pairing' | 'edit_pairing' | 'cancel_pairing' | 'recover_setup'
-  | 'run_checks' | 'check_update' | 'download_update' | 'cancel_update' | 'apply_update' | 'get_update_guard' | 'get_setup_state' | 'robot_ready' | 'get_operation' | 'advance_setup'
+  | 'run_checks' | 'check_update' | 'download_update' | 'cancel_update' | 'apply_update' | 'get_update_guard' | 'get_update_storage' | 'clean_update_storage' | 'discard_update' | 'get_setup_state' | 'robot_ready' | 'get_operation' | 'advance_setup'
   | 'list_notifications' | 'list_logs' | 'export_diagnostics' | 'open_codex' | 'open_known_folder' | 'open_allowed_url';
 
 export const deliveryLabels: Record<DeliveryState, string> = {
