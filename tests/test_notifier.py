@@ -16,7 +16,7 @@ PACKAGE_DIR = Path(__file__).resolve().parents[1] / "src" / "codex_desktop_weixi
 sys.path.insert(0, str(PACKAGE_DIR))
 
 from models import Confidence, Notification, TurnState
-from notifier import CCConnectSender, DeliverySettings, NotificationDispatcher, format_notification, save_delivery_settings, is_local_api_delivery_error
+from notifier import reply_label, image_plan, prefers_image, notification_pages, CCConnectSender, DeliverySettings, NotificationDispatcher, format_notification, save_delivery_settings, is_local_api_delivery_error
 
 
 class FakeSender:
@@ -147,6 +147,183 @@ class NotificationDispatcherTests(unittest.TestCase):
     def test_notification_contains_full_thread_reference_for_qq_quote(self) -> None:
         rendered = format_notification(self.note())
         self.assertIn("对话编号：s", rendered)
+
+    def test_completion_pages_keep_body_and_route(self):
+        text = "## 结果\n\n" + ("- **重点**\n    缩进😀\n" * 300) + "尾部"
+        note = replace(self.note(), message=text)
+        pages = notification_pages(note, "token")
+        self.assertGreater(len(pages), 2)
+        for i, page in enumerate(pages, 1):
+            self.assertLessEqual(len(page), 1800)
+            self.assertIn(f" · {i}/{len(pages)}", page)
+            self.assertTrue(page.endswith("对话编号：s\n引用标识：token"))
+        self.assertEqual("".join(page.split("\n\n", 1)[1].split("\n\n模型：")[0] for page in pages), text)
+
+    def test_label_follows_session_and_turn_not_title(self):
+        note = self.note()
+        label = reply_label(note)
+        self.assertRegex(label, r"^[A-Z2-7]{4}-[A-Z2-7]{3}$")
+        self.assertEqual(label, reply_label(replace(note, title="重命名", message="正文")))
+        other = reply_label(replace(note, turn_id="other"))
+        self.assertEqual(label[:4], other[:4])
+        self.assertNotEqual(label, other)
+        self.assertNotEqual(label[:4], reply_label(replace(note, session_id="other"))[:4])
+        pages = notification_pages(replace(note, message="长" * 4000))
+        for i, page in enumerate(pages, 1):
+            self.assertTrue(page.startswith(f"✅ {label} · {i}/3 "))
+
+    def test_two_sessions_serialize_across_restart_but_allow_approval(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            save_delivery_settings(root / "settings.json", DeliverySettings(mode="cc-connect"))
+            sender = FakeSender()
+            dispatcher = NotificationDispatcher(root, sender=sender)
+            first = replace(self.note(), message="甲" * 2200)
+            second = replace(first, session_id="other", message="乙" * 2300, dedupe_key="second",
+                             created_at=first.created_at + timedelta(microseconds=1))
+            dispatcher.emit(first)
+            dispatcher.emit(second)
+            dispatcher.flush(max_items=10)
+            self.assertEqual(sender.messages, notification_pages(first)[:1])
+            dispatcher = NotificationDispatcher(root, sender=sender)
+            urgent = replace(second, state=TurnState.WAITING_APPROVAL, dedupe_key="approval", message="请确认")
+            dispatcher.emit(urgent)
+            dispatcher.flush(max_items=10)
+            self.assertEqual(sender.messages[1:], [format_notification(urgent)])
+            for name in (first, second):
+                path = dispatcher.pending / dispatcher._item_name(name)
+                item = json.loads(path.read_text(encoding="utf8"))
+                item["next_attempt_at"] = first.created_at.isoformat()
+                path.write_text(json.dumps(item), encoding="utf8")
+                dispatcher.flush(max_items=10)
+            self.assertEqual(sender.messages[2:], notification_pages(first)[1:] + notification_pages(second))
+
+    def test_retry_backoff_releases_other_completions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            save_delivery_settings(root / "settings.json", DeliverySettings(mode="cc-connect"))
+            sender = FakeSender()
+            dispatcher = NotificationDispatcher(root, sender=sender)
+            note = replace(self.note(), message="长" * 2200)
+            dispatcher.emit(note)
+            dispatcher.flush()
+            path, = dispatcher.pending.glob("*.json")
+            item = json.loads(path.read_text(encoding="utf8"))
+            item["next_attempt_at"] = note.created_at.isoformat()
+            path.write_text(json.dumps(item), encoding="utf8")
+            sender.success = False
+            dispatcher.flush()
+            sender.success = True
+            other = replace(self.note(), session_id="other", dedupe_key="next")
+            dispatcher.emit(other)
+            self.assertEqual(dispatcher.flush(), 1)
+            self.assertEqual(sender.messages[-1], format_notification(other))
+
+    def test_reply_preferences(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_QQ_REPLY_IMAGES":"1"}):
+            root = Path(tmp)
+            save_delivery_settings(root / "settings.json", DeliverySettings(mode="cc-connect"))
+            dispatcher = NotificationDispatcher(root)
+            with patch.object(dispatcher, "_reference_token", return_value="abcdefgh1234"), patch(
+                    "notifier.render_pages", return_value=["cGFnZTE="]) as render:
+                for mode, long_mode, body, image in [
+                        ("auto", "summary", "长"*6000, False), ("auto", "split", "长"*6000, False),
+                        ("image", "image", "短", True), ("markdown", "image", "$$x$$", False),
+                        ("plain", "image", "长"*6000, False), ("auto", "image", "$$x$$", True)]:
+                    (root / "ui-preferences.json").write_text(json.dumps(
+                        dict(replyFormat=mode, longReply=long_mode, imageTheme="dark")), encoding="utf8")
+                    note = replace(self.note(), session_id="s"*36, message=body, dedupe_key=mode+long_mode)
+                    dispatcher.emit(note)
+                    item = json.loads((dispatcher.pending / dispatcher._item_name(note)).read_text(encoding="utf8"))
+                    self.assertEqual(bool(item.get("images")), image)
+                    if image:
+                        render.assert_called_with(note, "dark")
+                    if long_mode == "summary":
+                        self.assertFalse(item["remaining_pages"])
+                        self.assertIn("仅显示摘要", item["message"])
+
+    def test_image_selection(self):
+        self.assertFalse(prefers_image("| 名称 | 数量 |\n|---|---|\n| A | 2 |"))
+        self.assertFalse(prefers_image("```py\nprint(42)\n```"))
+        self.assertTrue(prefers_image("长" * 5001))
+        self.assertTrue(prefers_image("```py\n" + "pass\n" * 16 + "```"))
+        self.assertTrue(prefers_image("$$x^2$$"))
+        with patch("notifier.render_pages", side_effect=OSError) as render:
+            note = replace(self.note(), session_id="s" * 36, message="$$x^2$$")
+            self.assertEqual(image_plan(note, "../bad"), {})
+            render.assert_not_called()
+            self.assertEqual(image_plan(note, "abcdefgh1234"), {})
+            render.assert_called_once()
+
+    def test_image_queue_restart_and_fallback(self):
+        class MediaSender(FakeSender):
+            images = []
+            def send_image(self, data, thread, token):
+                self.images.append((data, thread, token))
+                return data == b"page1", "media"
+
+        with tempfile.TemporaryDirectory() as temporary, patch.dict("os.environ", {"CODEX_QQ_REPLY_IMAGES": "1"}):
+            root = Path(temporary)
+            save_delivery_settings(root / "settings.json", DeliverySettings(mode="cc-connect"))
+            note = replace(self.note(), session_id="s" * 36, message="## 示例\n\n$$x^2$$")
+            sender = MediaSender()
+            dispatcher = NotificationDispatcher(root, sender=sender)
+            with patch.object(dispatcher, "_reference_token", return_value="abcdefgh1234"), patch(
+                    "notifier.render_pages", return_value=["cGFnZTE=", "cGFnZTI="]):
+                dispatcher.emit(note)
+            path, = dispatcher.pending.glob("*.json")
+            other = replace(self.note(), session_id="other", dedupe_key="other")
+            dispatcher.emit(other)
+            for delivered in [0, 0, 1]:
+                item = json.loads(path.read_text(encoding="utf8"))
+                item["next_attempt_at"] = note.created_at.isoformat()
+                path.write_text(json.dumps(item), encoding="utf8")
+                active = NotificationDispatcher(root, sender=sender)
+                self.assertEqual(active.flush(), delivered)
+                if not delivered:
+                    self.assertEqual(active.flush(max_items=10), 0)
+            self.assertEqual(sender.images, [(page, note.session_id, "abcdefgh1234") for page in (b"page1", b"page2")])
+            self.assertIn("2 张图", sender.messages[0])
+            self.assertIn(reply_label(note), sender.messages[0])
+            self.assertEqual(sender.messages[1:], notification_pages(note, "abcdefgh1234"))
+            self.assertFalse(path.exists())
+
+    def test_image_success_discards_text_fallback(self):
+        item = {"images": ["one", "two"], "image_token": "token", "remaining_pages": ["backup"]}
+        self.assertTrue(NotificationDispatcher._advance_page(item))
+        self.assertFalse(NotificationDispatcher._advance_page(item))
+        self.assertEqual(item, {"remaining_pages": []})
+
+    def test_split_code_fence(self):
+        pages = notification_pages(replace(self.note(), message="```py\n" + "    pass\n" * 500 + "```"))
+        self.assertGreater(len(pages), 1)
+        for page in pages:
+            self.assertEqual(page.count("```"), 2)
+
+    def test_resume_completion_after_restart(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            save_delivery_settings(root / "settings.json", DeliverySettings(mode="cc-connect"))
+            sender = FakeSender()
+            note = replace(self.note(), message="中" * 2100 + "end")
+            dispatcher = NotificationDispatcher(root, sender=sender)
+            dispatcher.emit(note)
+            self.assertEqual(dispatcher.flush(), 0)
+            path, = dispatcher.pending.glob("*.json")
+            def due():
+                item = json.loads(path.read_text(encoding="utf8"))
+                item["next_attempt_at"] = note.created_at.isoformat()
+                path.write_text(json.dumps(item), encoding="utf8")
+            due()
+            sender.success = False
+            self.assertEqual(NotificationDispatcher(root, sender=sender).flush(), 0)
+            sender.success = True
+            due()
+            restarted = NotificationDispatcher(root, sender=sender)
+            restarted.emit(note)
+            self.assertEqual(restarted.flush(), 1)
+            self.assertEqual(sender.messages, [*notification_pages(note), notification_pages(note)[1]])
+            self.assertFalse(path.exists())
 
     def test_long_notification_keeps_full_route_footer(self) -> None:
         note = replace(self.note(), message="完整中文😀" * 1000, session_id="00000000-0000-7000-8000-000000000001")

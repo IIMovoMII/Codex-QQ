@@ -593,6 +593,9 @@ def start_cc_connect_service(data_dir: Path) -> dict[str, Any]:
             }
     settings = DeliverySettings.load(paths["root"] / "settings.json")
     executable = shutil.which(settings.executable) or settings.executable
+    # Source builds can test a candidate without changing the installed binding.
+    if Path(__file__).resolve().parent.parent.name == "src":
+        executable = os.environ.get("CODEX_QQ_DEV_GATEWAY") or executable
     if not executable or not Path(executable).exists():
         return {"cc_connect_started": False, "cc_connect_pid": None, "reason": "not_configured"}
     if not settings.config_path or not Path(settings.config_path).is_file():
@@ -618,9 +621,15 @@ def start_cc_connect_service(data_dir: Path) -> dict[str, Any]:
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = 0
+    gateway_env = os.environ.copy()
+    gateway_env.pop("CODEX_QQ_IMAGE_SESSION", None)
+    gateway_env["CODEX_QQ_PREFERENCES"] = str(paths["root"] / "ui-preferences.json")
+    if gateway_env.get("CODEX_QQ_REPLY_IMAGES", "1") == "1" and settings.session.startswith("qqbot:"):
+        gateway_env["CODEX_QQ_IMAGE_SESSION"] = settings.session
     with log_path.open("ab") as log:
         process = subprocess.Popen(
             [executable, "--config", settings.config_path],
+            env=gateway_env,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=log,

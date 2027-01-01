@@ -73,6 +73,7 @@ allow_from = {q(openid or '*')}
 # Empty by default; group messages never inherit allow_from.
 group_allow_from = ""
 markdown_support = false
+completion_markdown = true
 '''
     tomllib.loads(text)
     return text

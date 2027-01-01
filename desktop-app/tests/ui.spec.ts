@@ -135,3 +135,22 @@ test('unconfigured preview opens the binding wizard', async ({ page }, testInfo)
   await expect(page.getByLabel('AppSecret', { exact: true })).toHaveAttribute('type', 'password');
   await expect(page.getByRole('button', { name: '设计预览' })).toBeVisible();
 });
+
+test('reply format controls and theme persist', async ({ page }) => {
+  const open = async () => {
+    await page.goto('/');
+    await page.getByRole('button', {name:'设置', exact:true}).click();
+    await page.getByRole('group', {name:'设置分类'}).getByRole('button', {name:'消息'}).click();
+  };
+  await open();
+  const format = page.getByRole('group', {name:'消息格式'});
+  await format.getByText('纯文本').click();
+  await expect(page.getByRole('group', {name:'图片主题'})).toBeHidden();
+  await format.getByText('智能').click();
+  await page.getByRole('group', {name:'长消息处理'}).getByText('分段').click();
+  await page.getByRole('group', {name:'图片主题'}).getByText('深色').click();
+  await page.reload();
+  await open();
+  await expect(page.getByRole('group', {name:'图片主题'}).getByText('深色')).toHaveAttribute('aria-pressed','true');
+  await expect(page.getByRole('group', {name:'长消息处理'}).getByText('分段')).toHaveAttribute('aria-pressed','true');
+});

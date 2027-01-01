@@ -78,7 +78,7 @@ def main() -> None:
     run_checked(args.go, ['test', './agent/acp'], args.source)
     run_checked(args.go, ['test', './platform/qqbot', '-run', '^$'], args.source)
     run_checked(args.go, ['test', './platform/qqbot', '-run',
-                          '^(TestPermissionButton|TestNewPermissionRequest|TestControlFooter|TestC2CMessagesWithoutUserIdentity|TestGroup)'],
+                          '^(TestCompletion|TestPermissionButton|TestNewPermissionRequest|TestControlFooter|TestC2CMessagesWithoutUserIdentity|TestGroup)'],
                 args.source)
     run_checked(args.go, ['test', './core', '-run',
                           '^(TestMetadataDispatchPreservesQueuedEventIdentity|TestHandlePendingPermission_StalePermissionCallback_Dropped)$'],

@@ -45,10 +45,43 @@
 </script>
 
 <div class="page">
-  <PageHeader title="设置" subtitle="管理启动方式、界面外观和本机数据" />
+  <PageHeader title="设置" subtitle="管理启动方式、界面外观、QQ 回复和本机数据" />
   <SectionTabs group="settings"/>
 
-  {#if tab === 'appearance'}
+  {#if tab === 'replies'}
+    <section class="page-section">
+      <div class="section-heading"><h2>任务完成回复</h2><span class="muted small">对新通知生效</span></div>
+      <div class="surface settings-list">
+        <div class="settings-row"><span class="settings-icon"><Icon name="bell" size={18}/></span>
+          <div class="settings-copy"><strong>消息格式</strong><span>智能模式保留可复制的文字，长代码和块级公式转为图片</span></div>
+          <Segmented label="消息格式" value={app.preferences.replyFormat} onchange={(v) => app.preference('replyFormat', v as Preferences['replyFormat'])}
+            options={[{value:'auto',label:'智能'},{value:'markdown',label:'Markdown'},{value:'image',label:'图片'},{value:'plain',label:'纯文本'}]}/>
+        </div>
+        {#if app.preferences.replyFormat === 'auto'}
+          <div class="settings-row"><span class="settings-icon"><Icon name="layers" size={18}/></span>
+            <div class="settings-copy"><strong>超过 5,000 字符</strong><span>仅摘要会省略正文，完整回复可在电脑查看</span></div>
+            <Segmented label="长消息处理" value={app.preferences.longReply} onchange={(v) => app.preference('longReply', v as Preferences['longReply'])}
+              options={[{value:'image',label:'转图片'},{value:'split',label:'分段'},{value:'summary',label:'仅摘要'}]}/>
+          </div>
+        {/if}
+        {#if ['auto','image'].includes(app.preferences.replyFormat)}
+          <div class="settings-row"><span class="settings-icon"><Icon name="monitor" size={18}/></span>
+            <div class="settings-copy"><strong>图片主题</strong><span>跟随系统时使用电脑的明暗设置</span></div>
+            <Segmented label="图片主题" value={app.preferences.imageTheme} onchange={(v) => app.preference('imageTheme', v as Preferences['imageTheme'])} options={[...tabsTheme]}/>
+          </div>
+        {/if}
+      </div>
+      <p class="muted small settings-foot">图片由本机 Edge 离线生成。渲染失败或超过 8 页时，将改用文字分段发送。</p>
+    </section>
+    <section class="page-section">
+      <div class="section-heading"><h2>识别同一轮回复</h2></div>
+      <div class="surface settings-list">
+        <div class="settings-row"><span class="settings-icon"><Icon name="check" size={18}/></span>
+          <div class="settings-copy"><strong>K7PM-F3A · 2/3</strong><span>K7PM 代表对话，F3A 代表本轮任务，2/3 表示第 2 页。引用任意一页即可继续。</span></div>
+        </div>
+      </div>
+    </section>
+  {:else if tab === 'appearance'}
     <section class="page-section">
       <div class="section-heading"><h2>主题</h2></div>
       <div class="theme-choices" role="group" aria-label="选择主题">

@@ -79,13 +79,19 @@ def _first_scalar(flattened: list[tuple[str, Any]], names: tuple[str, ...]) -> s
     return None
 
 
-def redact_error_text(text: str, *, limit: int = 500) -> str:
-    cleaned = " ".join(text.replace("\x00", " ").split())
+def redact_reply(text: str) -> str:
+    """Redact before pagination, preserving Markdown whitespace."""
+    cleaned = text.replace("\x00", " ").replace("\r\n", "\n").replace("\r", "\n")
     for pattern, replacement in _SECRET_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
     cleaned = _URL_PATTERN.sub("<接口地址>", cleaned)
     cleaned = _WINDOWS_PATH_PATTERN.sub("<本地路径>", cleaned)
     cleaned = _UNIX_PATH_PATTERN.sub("<本地路径>", cleaned)
+    return cleaned
+
+
+def redact_error_text(text: str, *, limit: int = 500) -> str:
+    cleaned = redact_reply(" ".join(text.replace("\x00", " ").split()))
     if len(cleaned) > limit:
         cleaned = cleaned[: limit - 1].rstrip() + "…"
     return cleaned or "Codex 没有提供可显示的错误说明。"

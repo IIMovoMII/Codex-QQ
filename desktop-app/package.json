@@ -16,7 +16,12 @@
   },
   "dependencies": {
     "@lucide/svelte": "1.72.0",
+    "@mdit/plugin-katex": "1.2.1",
     "@tauri-apps/api": "2.12.4",
+    "highlight.js": "11.13.0",
+    "katex": "0.19.4",
+    "markdown-it": "15.2.2",
+    "playwright-core": "1.65.0",
     "svelte": "5.57.3"
   },
   "devDependencies": {
