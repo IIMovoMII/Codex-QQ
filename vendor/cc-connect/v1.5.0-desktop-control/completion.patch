@@ -1,0 +1,320 @@
+diff --git a/core/engine.go b/core/engine.go
+index bb160c9..a7dd542 100644
+--- a/core/engine.go
++++ b/core/engine.go
+@@ -10961,7 +10961,11 @@ func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []I
+ 		return fmt.Errorf("message or attachment is required")
+ 	}
+ 	if (len(images) > 0 || len(files) > 0) && !e.attachmentSendEnabled {
+-		return ErrAttachmentSendDisabled
++		// The optional reply renderer only targets the configured notification session.
++		permit, ok := p.(interface{ AllowsReplyImage(string, ImageAttachment) bool })
++		if !ok || len(images) != 1 || len(files) != 0 || message != "" || !permit.AllowsReplyImage(sessionKey, images[0]) {
++			return ErrAttachmentSendDisabled
++		}
+ 	}
+ 
+ 	var imageSender ImageSender
+diff --git a/platform/qqbot/completion_test.go b/platform/qqbot/completion_test.go
+new file mode 100644
+index 0000000..688a57e
+--- /dev/null
++++ b/platform/qqbot/completion_test.go
+@@ -0,0 +1,136 @@
++package qqbot
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"github.com/chenhg5/cc-connect/core"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestCompletionFallback(t *testing.T) {
++	for _, c := range []struct {
++		err  error
++		r    messageReceipt
++		want bool
++	}{
++		{errors.New("qqbot: api POST url returned 400: invalid Markdown"), messageReceipt{}, true},
++		{nil, messageReceipt{Code: 1, Message: "markdown unsupported"}, true},
++		{nil, messageReceipt{}, false},
++		{errors.New("timeout"), messageReceipt{}, false},
++		{errors.New("api returned 429: markdown quota"), messageReceipt{}, false},
++		{nil, messageReceipt{ID: "ok", Code: 1, Message: "markdown"}, false},
++	} {
++		if rejectedMarkdown(c.err, c.r) != c.want {
++			t.Fatalf("unexpected fallback: %+v", c)
++		}
++	}
++}
++
++type completionHTTP func(*http.Request) (*http.Response, error)
++
++func (h completionHTTP) RoundTrip(req *http.Request) (*http.Response, error) { return h(req) }
++
++func TestCompletionWire(t *testing.T) {
++	old := core.HTTPClient
++	defer func() { core.HTTPClient = old }()
++	const text = "✅ 已完成\n\n## 结果\n\n- **第一项**\n\n对话编号：s"
++	count := 0
++	core.HTTPClient = &http.Client{Transport: completionHTTP(func(req *http.Request) (*http.Response, error) {
++		count++
++		var payload struct {
++			Type     int `json:"msg_type"`
++			Content  string
++			Markdown struct{ Content string }
++		}
++		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
++			t.Fatal(err)
++		}
++		status, raw := 200, `{"id":"accepted"}`
++		if count == 1 {
++			if payload.Type != 2 || payload.Markdown.Content != text || payload.Content != "" {
++				t.Fatal(payload)
++			}
++			status, raw = 400, `{"message":"invalid markdown"}`
++		} else if payload.Type != 0 || payload.Content != text || payload.Markdown.Content != "" {
++			t.Fatal(payload)
++		}
++		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(raw))}, nil
++	})}
++	p := &Platform{completionMarkdown: true, token: "test", tokenExpiry: time.Now().Add(time.Hour), messageCache: make(map[string]cachedMessage)}
++	if err := p.Send(context.Background(), &replyContext{messageType: "c2c"}, strings.ReplaceAll(text, "\n", "\r\n")); err != nil {
++		t.Fatal(err)
++	}
++	if count != 2 || len(p.messageCache) != 1 {
++		t.Fatal(count)
++	}
++}
++
++func TestCompletionImage(t *testing.T) {
++	old := core.HTTPClient
++	defer func() { core.HTTPClient = old }()
++	const thread = "test-thread-00000000000001"
++	const footer = "对话编号：" + thread + "\n引用标识：abcdefghijkl"
++	p := &Platform{token: "test", tokenExpiry: time.Now().Add(time.Hour), messageCachePath: filepath.Join(t.TempDir(), "cache.json")}
++	result := `{"id":"picture"}`
++	core.HTTPClient = &http.Client{Transport: completionHTTP(func(req *http.Request) (*http.Response, error) {
++		data, _ := io.ReadAll(req.Body)
++		if strings.Contains(string(data), thread) {
++			t.Fatal("route exposed")
++		}
++		raw := result
++		if strings.HasSuffix(req.URL.Path, "/files") {
++			raw = `{"file_info":"test-info"}`
++		} else if !strings.Contains(string(data), `"msg_type":7`) || !strings.Contains(string(data), "test-info") {
++			t.Fatal("invalid media payload")
++		}
++		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(raw))}, nil
++	})}
++	send := func() error {
++		return p.SendImage(context.Background(), &replyContext{messageType: "c2c"}, core.ImageAttachment{FileName: "codex." + thread + ".abcdefghijkl.png", Data: []byte("sample")})
++	}
++	if err := send(); err != nil {
++		t.Fatal(err)
++	}
++	if p.controlReference("picture") != footer {
++		t.Fatal("missing route")
++	}
++	result = `{"code":42,"id":"bad"}`
++	if send() == nil || p.controlReference("bad") != "" {
++		t.Fatal("accepted rejected image")
++	}
++	result = `{}`
++	if send() == nil {
++		t.Fatal("missing receipt")
++	}
++}
++
++func TestCompletionImageScope(t *testing.T) {
++	p := &Platform{}
++	img := core.ImageAttachment{FileName: "codex.test-thread-00000000000001.abcdefghijkl.png", MimeType: "image/png", Data: []byte("\x89PNG\r\n\x1a\n")}
++	t.Setenv("CODEX_QQ_IMAGE_SESSION", "qqbot:private:demo")
++	if !p.AllowsReplyImage("qqbot:private:demo", img) || p.AllowsReplyImage("other", img) {
++		t.Fatal("scope mismatch")
++	}
++	img.FileName = "photo.png"
++	if p.AllowsReplyImage("qqbot:private:demo", img) {
++		t.Fatal("unrouted image")
++	}
++}
++
++func TestCompletionPlain(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "ui-preferences.json")
++	t.Setenv("CODEX_QQ_PREFERENCES", path)
++	if plainReply() {
++		t.Fatal("default should be Markdown")
++	}
++	if err := os.WriteFile(path, []byte(`{"replyFormat":"plain"}`), 0600); err != nil || !plainReply() {
++		t.Fatal("ignored preference")
++	}
++}
+diff --git a/platform/qqbot/qqbot.go b/platform/qqbot/qqbot.go
+index e11dc67..2428483 100644
+--- a/platform/qqbot/qqbot.go
++++ b/platform/qqbot/qqbot.go
+@@ -71,6 +71,7 @@ type Platform struct {
+ 	groupAllowFrom        string
+ 	shareSessionInChannel bool
+ 	intents               int
++	completionMarkdown    bool
+ 	markdownSupport       bool // enable markdown messages (msg_type: 2)
+ 	handler               core.MessageHandler
+ 	ctx                   context.Context // lifetime context for the platform
+@@ -177,6 +178,7 @@ func New(opts map[string]any) (core.Platform, error) {
+ 	allowFrom, _ := opts["allow_from"].(string)
+ 	groupAllowFrom, _ := opts["group_allow_from"].(string)
+ 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
++	completionMarkdown, configured := opts["completion_markdown"].(bool)
+ 	markdownSupport, _ := opts["markdown_support"].(bool)
+ 
+ 	intents := defaultIntents
+@@ -196,6 +198,7 @@ func New(opts map[string]any) (core.Platform, error) {
+ 		groupAllowFrom:        strings.TrimSpace(groupAllowFrom),
+ 		shareSessionInChannel: shareSessionInChannel,
+ 		intents:               intents,
++		completionMarkdown:    !configured || completionMarkdown,
+ 		markdownSupport:       markdownSupport,
+ 		messageCachePath:      qqbotMessageCachePath(dataDir),
+ 	}
+@@ -245,6 +248,7 @@ func (p *Platform) Send(ctx context.Context, replyCtx any, content string) error
+ 		return fmt.Errorf("qqbot: invalid reply context")
+ 	}
+ 
++	content = strings.ReplaceAll(content, "\r\n", "\n")
+ 	chunks := core.SplitMessageCodeFenceAware(content, messageMaxLen)
+ 	for _, chunk := range chunks {
+ 		if err := p.sendMessage(rctx, chunk); err != nil {
+@@ -286,7 +290,27 @@ func (p *Platform) SendImage(ctx context.Context, replyCtx any, img core.ImageAt
+ 		body["msg_seq"] = p.nextMsgSeq(rctx.eventMsgID)
+ 	}
+ 
+-	return p.apiRequest("POST", url, body)
++	var receipt messageReceipt
++	if err := p.apiRequestJSON("POST", url, body, &receipt); err != nil {
++		return err
++	}
++	if receipt.Code != 0 {
++		return fmt.Errorf("qqbot: image rejected with code %d", receipt.Code)
++	}
++	id := strings.TrimSpace(receipt.ID)
++	if id == "" {
++		id = strings.TrimSpace(receipt.MsgID)
++	}
++	if id == "" {
++		return fmt.Errorf("qqbot: image acceptance missing ID; outcome unknown")
++	}
++	// Routing stays local. QQ receives only the image bytes, never the file name.
++	route := imageRoute(img.FileName)
++	if rctx.eventMsgID == "" && route != "" {
++		p.cacheMessage(id, route)
++	}
++	slog.Info("qqbot: image accepted", "message_hash", deliveryHash(id), "routed", route != "")
++	return nil
+ }
+ 
+ // uploadRichMedia uploads a file to QQ Bot rich media API and returns the file_info.
+@@ -1469,7 +1493,8 @@ func (p *Platform) sendMessage(rctx *replyContext, content string) error {
+ 	}
+ 
+ 	var body map[string]any
+-	if p.markdownSupport {
++	completion := p.completionMarkdown && rctx.eventMsgID == "" && strings.HasPrefix(content, "✅ ") && !plainReply()
++	if p.markdownSupport || completion {
+ 		// Markdown format (msg_type: 2)
+ 		body = map[string]any{
+ 			"markdown": map[string]any{
+@@ -1493,12 +1518,15 @@ func (p *Platform) sendMessage(rctx *replyContext, content string) error {
+ 		body["msg_seq"] = p.nextMsgSeq(rctx.eventMsgID)
+ 	}
+ 
+-	var resp struct {
+-		ID    string `json:"id"`
+-		MsgID string `json:"msg_id"`
+-		Code  int `json:"code"`
++	var resp messageReceipt
++	err := p.apiRequestJSON("POST", url, body, &resp)
++	if completion && rejectedMarkdown(err, resp) {
++		slog.Warn("qqbot: markdown rejected, retrying as text")
++		body = map[string]any{"content": content, "msg_type": 0}
++		resp = messageReceipt{}
++		err = p.apiRequestJSON("POST", url, body, &resp)
+ 	}
+-	if err := p.apiRequestJSON("POST", url, body, &resp); err != nil {
++	if err != nil {
+ 		return err
+ 	}
+ 	if resp.Code != 0 {
+@@ -1514,7 +1542,7 @@ func (p *Platform) sendMessage(rctx *replyContext, content string) error {
+ 	p.cacheMessage(msgID, content)
+ 	mode := "active"
+ 	if rctx.eventMsgID != "" { mode = "passive" }
+-	slog.Info("qqbot: message accepted", "mode", mode, "message_hash", deliveryHash(msgID),
++	slog.Info("qqbot: message accepted", "mode", mode, "msg_type", body["msg_type"], "message_hash", deliveryHash(msgID),
+ 		"target_hash", deliveryHash(rctx.userOpenID+":"+rctx.groupOpenID),
+ 		"event_hash", deliveryHash(rctx.eventMsgID), "sequence", body["msg_seq"],
+ 		"content_hash", deliveryHash(content))
+@@ -1939,3 +1967,55 @@ func truncateRunes(s string, max int) string {
+ 	}
+ 	return string([]rune(s)[:max])
+ }
++
++type messageReceipt struct {
++	ID string `json:"id"`
++	MsgID string `json:"msg_id"`
++	Code int `json:"code"`
++	Message string `json:"message"`
++}
++
++// Never immediately replay timeouts, ambiguous successes or rate limits.
++func rejectedMarkdown(err error, r messageReceipt) bool {
++	if r.ID != "" || r.MsgID != "" {
++		return false
++	}
++	detail := r.Message
++	if err != nil {
++		detail = err.Error()
++		if !strings.Contains(detail, " returned 400:") && !strings.Contains(detail, " returned 400 (after retry):") {
++			return false
++		}
++	} else if r.Code == 0 {
++		return false
++	}
++	return strings.Contains(strings.ToLower(detail), "markdown")
++}
++
++func imageRoute(name string) string {
++	fields := strings.Split(name, ".")
++	if len(fields) == 4 && fields[0] == "codex" && fields[3] == "png" {
++		thread, token := "对话编号："+fields[1], "引用标识："+fields[2]
++		if controlFooterLine.MatchString(thread) && controlFooterLine.MatchString(token) {
++			return thread + "\n" + token
++		}
++	}
++	return ""
++}
++
++func (p *Platform) AllowsReplyImage(session string, img core.ImageAttachment) bool {
++	return session != "" && session == os.Getenv("CODEX_QQ_IMAGE_SESSION") &&
++		img.MimeType == "image/png" && len(img.Data) <= 2000000 &&
++		http.DetectContentType(img.Data) == "image/png" && imageRoute(img.FileName) != ""
++}
++
++// The desktop preference is read at send time so no gateway restart is needed.
++func plainReply() bool {
++	path := os.Getenv("CODEX_QQ_PREFERENCES")
++	if path == "" {
++		return false
++	}
++	data, err := os.ReadFile(path)
++	var prefs struct{ ReplyFormat string }
++	return err == nil && json.Unmarshal(data, &prefs) == nil && prefs.ReplyFormat == "plain"
++}

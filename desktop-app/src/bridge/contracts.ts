@@ -9,6 +9,9 @@ export interface Preferences {
   transparency: boolean;
   motion: boolean;
   quality: 'auto' | 'fine' | 'light';
+  replyFormat: 'auto' | 'markdown' | 'image' | 'plain';
+  longReply: 'image' | 'split' | 'summary';
+  imageTheme: Theme;
   startupView: 'overview' | 'tray';
   checkUpdates: boolean;
   automaticUpdates: boolean;

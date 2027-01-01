@@ -48,6 +48,7 @@
       "resources/tools/": "tools/",
       "resources/licenses/": "licenses/",
       "resources/build-manifest.json": "build-manifest.json",
+      "resources/renderer/": "renderer/",
       "resources/gateway.exe": "gateway.exe",
       "../../LICENSE": "LICENSE",
       "../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"

@@ -28,6 +28,11 @@ class StateMachineTests(unittest.TestCase):
         machine.apply(signal(SignalKind.TURN_STARTED))
         return machine
 
+    def test_completion_keeps_long_markdown_and_redacts_before_splitting(self):
+        body = "## 标题\n\n- **结果**\n    缩进\n" + "长" * 20000 + "\nAPI_KEY=abc123\n结尾"
+        note, = self.new_machine().apply(signal(SignalKind.TURN_COMPLETED, 2, last_assistant_message=body))
+        self.assertEqual(note.message, body.replace("abc123", "<已隐藏>"))
+
     def test_success(self) -> None:
         machine = self.new_machine()
         notes = machine.apply(signal(SignalKind.TURN_COMPLETED, 2, last_assistant_message="完成", error=None))

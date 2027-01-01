@@ -5,6 +5,7 @@ import { deliveriesFor, snapshotFor } from '../preview/fixtures';
 
 export const defaultPreferences: Preferences = {
   version: 1, theme: 'light', transparency: true, motion: true, quality: 'auto',
+  replyFormat: 'auto', longReply: 'image', imageTheme: 'system',
   startupView: 'overview', checkUpdates: true, automaticUpdates: false,
 };
 const storageKey = 'codex-qq.ui.preferences.v1';
@@ -14,6 +15,9 @@ function readPreferences(): Preferences {
     const p = { ...defaultPreferences };
     if (['light', 'dark', 'system'].includes(raw.theme)) p.theme = raw.theme;
     if (['auto', 'fine', 'light'].includes(raw.quality)) p.quality = raw.quality;
+    if (['auto', 'markdown', 'image', 'plain'].includes(raw.replyFormat)) p.replyFormat = raw.replyFormat;
+    if (['image', 'split', 'summary'].includes(raw.longReply)) p.longReply = raw.longReply;
+    if (['light', 'dark', 'system'].includes(raw.imageTheme)) p.imageTheme = raw.imageTheme;
     if (['overview', 'tray'].includes(raw.startupView)) p.startupView = raw.startupView;
     for (const key of ['transparency', 'motion', 'checkUpdates', 'automaticUpdates'] as const) {
       if (typeof raw[key] === 'boolean') p[key] = raw[key];

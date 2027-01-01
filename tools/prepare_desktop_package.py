@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import subprocess
 import tempfile
 import urllib.request
 import zipfile
@@ -20,7 +21,7 @@ MAX_PYTHON_ARCHIVE_BYTES = 20 * 1024 * 1024
 
 def source_fingerprint() -> str:
     paths = [ROOT/p for p in ('LICENSE','THIRD_PARTY_NOTICES.md','desktop-app/package.json',
-             'desktop-app/package-lock.json','desktop-app/src-tauri/Cargo.toml','desktop-app/src-tauri/Cargo.lock',
+             'desktop-app/render-reply.mjs','desktop-app/package-lock.json','desktop-app/src-tauri/Cargo.toml','desktop-app/src-tauri/Cargo.lock',
              'desktop-app/src-tauri/build.rs','desktop-app/src-tauri/app.manifest','desktop-app/src-tauri/tauri.conf.json')]
     for directory in ('src/codex_desktop_weixin','desktop-app/src','desktop-app/src-tauri/src',
                       'desktop-app/src-tauri/installer','desktop-app/licenses'):
@@ -113,6 +114,43 @@ def _prepare_python() -> Path:
     return target
 
 
+def prepare_renderer(destination: Path) -> None:
+    app = ROOT / 'desktop-app'
+    node = shutil.which('node')
+    if not node or subprocess.check_output([node, '-v'], text=True).strip() != 'v24.14.0':
+        raise ValueError('Renderer packaging requires Node.js 24.14.0 x64')
+    destination.mkdir(exist_ok=True, parents=True)
+    shutil.copyfile(node, destination / 'node.exe')
+    shutil.copyfile(app / 'render-reply.mjs', destination / 'render-reply.mjs')
+    packages = json.loads((app / 'package-lock.json').read_text(encoding='utf-8'))['packages']
+    wanted = ['playwright-core', 'markdown-it', 'highlight.js', 'katex', '@mdit/plugin-katex']
+    seen = set()
+    while wanted:
+        name = wanted.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        relative = 'node_modules/' + name
+        record = packages[relative]
+        source = app / relative
+        if json.loads((source / 'package.json').read_text(encoding='utf-8'))['version'] != record['version']:
+            raise ValueError('Renderer dependency version mismatch: ' + name)
+        wanted.extend(record.get('dependencies', {}))
+        for file in source.rglob('*'):
+            path = file.relative_to(source)
+            if not file.is_file() or any(part.startswith('.') or part == 'node_modules' for part in path.parts):
+                continue
+            if file.suffix in ('.map', '.ts', '.md', '.woff', '.ttf') or 'test' in path.parts:
+                continue
+            if name == 'highlight.js' and path.parts[0] not in ('lib', 'styles', 'package.json') and path.as_posix() not in ('es/common.js', 'es/package.json'):
+                continue
+            if name == 'highlight.js' and path.parts[0] == 'styles' and file.name != 'github-dark.min.css':
+                continue
+            target = destination / relative / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(file, target)
+
+
 def main() -> int:
     python = _prepare_python()
     gateway = RESOURCES / "gateway.exe"
@@ -135,10 +173,13 @@ def main() -> int:
     for name in ('configure.py', 'pairing_agent.py', 'setup_process.py', 'setup_diagnostics.py'):
         shutil.copyfile(ROOT / 'tools' / name, tools / name)
     package = json.loads((ROOT / 'desktop-app/package.json').read_text(encoding='utf-8'))
+    prepare_renderer(RESOURCES / 'renderer')
     from prepare_desktop_licenses import prepare
     prepare(RESOURCES / 'licenses')
     files = {p.relative_to(RESOURCES).as_posix(): _hash_file(p) for p in RESOURCES.rglob('*')
              if p.is_file() and p.name != 'build-manifest.json'}
+    if len(files) > 2048:
+        raise ValueError('Installer manifest entry budget exceeded')
     if any('__pycache__' in name or name.endswith(('.pyc', '.log', '.jsonl')) for name in files):
         raise ValueError('Generated runtime contains forbidden cache or local data')
     (RESOURCES / 'build-manifest.json').write_text(json.dumps({

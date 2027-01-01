@@ -57,11 +57,15 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
     "version": 1, "theme": "light", "transparency": True, "motion": True,
     "quality": "auto", "startupView": "overview", "checkUpdates": True,
     "automaticUpdates": False,
+    "replyFormat": "auto", "longReply": "image", "imageTheme": "system",
 }
 PREFERENCE_ENUMS = {
     "theme": {"light", "dark", "system"},
     "quality": {"auto", "fine", "light"},
     "startupView": {"overview", "tray"},
+    "replyFormat": {"auto", "markdown", "image", "plain"},
+    "longReply": {"image", "split", "summary"},
+    "imageTheme": {"light", "dark", "system"},
 }
 PREFERENCE_BOOLEANS = {"transparency", "motion", "checkUpdates", "automaticUpdates"}
 STARTUP_APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"

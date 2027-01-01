@@ -62,7 +62,7 @@ def prepare(output: Path):
         records.append(record)
         blocks.append('\n'+json.dumps(record,ensure_ascii=False)+'\n')
         for path in paths: blocks.append(path.name+'\n'+path.read_text(encoding='utf-8-sig')+'\n')
-    for path in (upstream/'MPL-2.0.txt',upstream/'WebView2-SDK-1.0.3800.47.txt',upstream/'Go-1.25.14-LICENSE.txt'):
+    for path in (upstream/'Node-24.14.0-LICENSE.txt',upstream/'MPL-2.0.txt',upstream/'WebView2-SDK-1.0.3800.47.txt',upstream/'Go-1.25.14-LICENSE.txt'):
         blocks.append('\n'+path.name+'\n'+path.read_text(encoding='utf-8-sig'))
     for record in json.loads((upstream/'gateway-dependencies.json').read_text(encoding='utf-8')):
         path=ROOT/record['file']

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from errors import normalize_error, redact_error_text
+from errors import normalize_error, redact_error_text, redact_reply
 from models import Confidence, ErrorCategory, ErrorSummary, Notification, Signal, SignalKind, TurnState
 
 
@@ -75,7 +75,7 @@ class StateMachine:
         rows = []
         for runtime in self.turns.values():
             row = dict(vars(runtime))
-            row['last_assistant_message'] = redact_error_text(runtime.last_assistant_message, limit=MAX_RETAINED_ASSISTANT_CHARS)
+            row['last_assistant_message'] = redact_reply(runtime.last_assistant_message)[:MAX_RETAINED_ASSISTANT_CHARS]
             row['state'] = runtime.state.value
             for field_name in ('started_at', 'last_assistant_at', 'stop_observed_at'):
                 value = row[field_name]
@@ -200,12 +200,12 @@ class StateMachine:
 
     @staticmethod
     def _remember_assistant_message(runtime: TurnRuntime, message: str) -> None:
-        # The notification only needs a short preview. Keep a bounded prefix
-        # while active, then release it when the turn becomes terminal.
+        # Bound active evidence. Completion events may carry a longer final answer.
+        message = redact_reply(message)
         if len(message) <= MAX_RETAINED_ASSISTANT_CHARS:
             runtime.last_assistant_message = message
             return
-        marker = "\n…[内容已截断，仅用于本地状态判断]…\n"
+        marker = "\n…[中间内容超出缓存，请在电脑查看全文]…\n"
         budget = MAX_RETAINED_ASSISTANT_CHARS - len(marker)
         head = max(1, budget // 2)
         runtime.last_assistant_message = message[:head] + marker + message[-(budget - head):]
@@ -535,13 +535,16 @@ class StateMachine:
                     confidence=Confidence.INFERRED, title='Codex 任务已结束，结果未确认',
                     message='已收到 task_complete 结束事件，但本轮记录曾被截断、跳过损坏行，或旧游标未恢复到轮次开始；不能据此判断成功或失败。助手不会重跑任务，请在目标对话查看最终回复。')
             else:
-                preview = redact_error_text(runtime.last_assistant_message or "任务已经完成，但没有可显示的最终回复。", limit=1200)
+                reply = (redact_reply(final_message) if isinstance(final_message, str) and final_message
+                         else runtime.last_assistant_message)
+                if len(reply) > 100_000:
+                    reply = reply[:100_000] + "\n…[超出通知上限，请在电脑查看全文]"
                 note = self._notification(
                     runtime,
                     state=TurnState.COMPLETED,
                     confidence=Confidence.CERTAIN,
                     title="Codex 任务已完成",
-                    message=preview,
+                    message=reply or "任务已经完成，但没有可显示的最终回复。",
                 )
             self._compact_runtime(runtime)
             self._remember_retired((runtime.session_id, runtime.turn_id))

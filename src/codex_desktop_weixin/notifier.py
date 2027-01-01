@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import base64
+import tempfile
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
@@ -121,10 +124,23 @@ class CCConnectSender:
         return command
 
     def send(self, message: str) -> tuple[bool, str]:
+        return self._run(self.command(), message, self.settings.timeout_seconds)
+
+    def send_image(self, data: bytes, thread: str, token: str) -> tuple[bool, str]:
+        if not valid_route(thread, token):
+            return False, "image route invalid"
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / f"codex.{thread}.{token}.png"
+            path.write_bytes(data)
+            command = self.command()
+            command[2:3] = ["--image", str(path)]
+            return self._run(command, "", max(45, self.settings.timeout_seconds))
+
+    def _run(self, command: list[str], message: str, timeout: int) -> tuple[bool, str]:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         try:
             result = subprocess.run(
-                self.command(),
+                command,
                 # `cc-connect send` 直接调用平台出站接口，不会经过
                 # QQ→Desktop ACP 桥接器。这里必须原样发送，否则内部
                 # 控制标记会被用户在 QQ 中看到。
@@ -134,7 +150,7 @@ class CCConnectSender:
                 errors="replace",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=self.settings.timeout_seconds,
+                timeout=timeout,
                 creationflags=flags,
                 check=False,
             )
@@ -158,8 +174,26 @@ class ShadowNotifier:
         append_json_line(self.log_path, notification.to_dict())
 
 
+def reply_label(note: Notification) -> str:
+    """Display only. Routing still uses the full session ID and scoped reference."""
+    if not note.session_id:
+        return ""
+    def short(value: str, length: int) -> str:
+        digest = hashlib.sha256(value.encode()).digest()
+        return base64.b32encode(digest).decode()[:length]
+
+    return short(note.session_id, 4) + "-" + short(note.turn_id or note.dedupe_key, 3)
+
+
+def _heading(note: Notification, page: str = "") -> str:
+    title = notification_heading(note.title, note.state)
+    if note.state != TurnState.COMPLETED or not note.session_id:
+        return title + page
+    return f"✅ {reply_label(note)}{page}  {title.removeprefix('✅').strip()}"
+
+
 def format_notification(notification: Notification, *, reference_token: str | None = None) -> str:
-    lines = [notification_heading(notification.title, notification.state)]
+    lines = [_heading(notification)]
     if notification.message.strip():
         lines.extend(["", notification.message.strip()])
     if notification.model:
@@ -193,6 +227,114 @@ def format_notification(notification: Notification, *, reference_token: str | No
     return body + footer
 
 
+def _reply_chunks(text: str, budget: int) -> list[str]:
+    """Prefer paragraph and line boundaries. Balance split code fences."""
+    chunks = []
+    fence = ""
+    while text:
+        prefix = fence + "\n" if fence else ""
+        room = budget - len(prefix) - 5
+        end = min(len(text), room)
+        if end < len(text):
+            for sep in ("\n\n", "\n", "。", "！", "？", ". ", " "):
+                boundary = text.rfind(sep, room // 2, room)
+                if boundary >= 0:
+                    end = boundary + len(sep)
+                    break
+        part, text = text[:end], text[end:]
+        for line in part.splitlines():
+            if fence:
+                if line.strip() == fence[:3]:
+                    fence = ""
+            elif re.fullmatch(r" *(?:```|~~~)[\w+#.-]{0,32} *", line):
+                fence = line.strip()
+        chunks.append(prefix + part + ("\n" + fence[:3] if fence else ""))
+    return chunks
+
+
+def notification_pages(note: Notification, reference_token: str | None = None) -> list[str]:
+    if note.state != TurnState.COMPLETED or not note.message.strip():
+        return [format_notification(note, reference_token=reference_token)]
+    header = _heading(note)
+    footer = f"\n\n模型：{note.model}" if note.model else ""
+    if note.session_id.strip():
+        footer += f"\n\n对话编号：{note.session_id.strip()}"
+    if reference_token:
+        footer += f"\n引用标识：{reference_token}"
+    # Leave room for numbering and keep the routing footer inside each gateway chunk.
+    room = 1800 - len(header) - len(footer) - 24
+    if room < 128:
+        raise ValueError("notification metadata too long")
+    parts = _reply_chunks(note.message.strip("\n"), room)
+    total = len(parts)
+    return [(_heading(note, f" · {index}/{total}") if total > 1 else header) + "\n\n" + part + footer
+            for index, part in enumerate(parts, 1)]
+
+
+def valid_route(thread: str, token: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{20,100}", thread)
+                and re.fullmatch(r"[A-Za-z0-9_-]{12}", token))
+
+
+def prefers_image(text: str) -> bool:
+    # Keep ordinary tables, short snippets and lists selectable in QQ.
+    return (len(text) > 5000
+            or bool(re.search(r"\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]", text))
+            or any(len(block) >= 400 or block.count("\n") >= 12
+                   for block in re.findall(r"(?ms)^ *(?:```|~~~)[^\n]*\n(.*?)^ *(?:```|~~~)", text)))
+
+
+def render_pages(note: Notification, theme: str = "system") -> list[str]:
+    root = Path(__file__).resolve().parents[2]
+    packaged = Path(__file__).resolve().parents[1].name == "backend"
+    renderer = root / ("renderer" if packaged else "desktop-app") / "render-reply.mjs"
+    node = str(renderer.parent / "node.exe") if packaged else "node"
+    if theme == "system":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+                theme = "light" if winreg.QueryValueEx(key, "AppsUseLightTheme")[0] else "dark"
+        except (OSError, ImportError):
+            theme = "light"
+    if not renderer.is_file():
+        return []
+    with tempfile.TemporaryDirectory() as folder:
+        result = subprocess.run(
+            [node, str(renderer), folder],
+            input=json.dumps({"title": note.title[:100], "body": note.message, "label": reply_label(note), "theme": theme}).encode(),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        count = int(result.stdout.strip())
+        if not 1 <= count <= 8:
+            return []
+        pages = []
+        for index in range(count):
+            data = (Path(folder) / f"{index}.png").read_bytes()
+            if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) > 2_000_000:
+                return []
+            pages.append(base64.b64encode(data).decode("ascii"))
+        return pages
+
+
+def image_plan(note: Notification, token: str, *, force: bool = False, theme: str = "system") -> dict:
+    if (note.state != TurnState.COMPLETED or not valid_route(note.session_id, token)
+            or not (force or prefers_image(note.message))):
+        return {}
+    try:
+        images = render_pages(note, theme)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    if not images:
+        return {}
+    preview = next((line.strip().lstrip("# ") for line in note.message.splitlines()
+                    if line.strip() and not line.lstrip().startswith(("```", "~~~", "$$", "|"))), "")
+    summary = (preview[:120] + ("…" if len(preview) > 120 else "") + "\n\n"
+               + f"完整回复共 {len(images)} 张图，可引用本条或图片继续对话。")
+    return {"images": images, "image_token": token,
+            "image_summary": format_notification(replace(note, message=summary), reference_token=token)}
+
+
 class NotificationDispatcher:
     """Always logs locally; optionally drains a durable CC Connect outbox."""
 
@@ -219,6 +361,7 @@ class NotificationDispatcher:
                                      retained=(self.dead_letter,))
         # If every durable success write fails, stop further sends until this
         # one fact is saved. Memory remains bounded even during disk failure.
+        self._unrecorded_page: tuple[Path, dict] | None = None
         self._unrecorded_success: tuple[Path, dict] | None = None
         shadowed: set[str] = set()
         delivered: set[str] = set()
@@ -383,12 +526,37 @@ class NotificationDispatcher:
             # The outbox is authoritative. If this atomic write fails, the
             # monitor can roll back its reducer and replay the source record.
             reference_token = self._reference_token(notification)
+            try:
+                prefs = json.loads((self.data_dir / "ui-preferences.json").read_text(encoding="utf-8"))
+                if not isinstance(prefs, dict):
+                    prefs = {}
+            except (OSError, ValueError):
+                prefs = {}
+            mode = prefs.get("replyFormat", "auto")
+            long_mode = prefs.get("longReply", "image")
+            long_auto = (notification.state == TurnState.COMPLETED and mode == "auto"
+                         and len(notification.message) > 5000)
+            if long_auto and long_mode == "summary":
+                brief = notification.message[:480].rstrip() + "…\n\n仅显示摘要，完整回复请在电脑查看。"
+                pages = [format_notification(replace(notification, message=brief), reference_token=reference_token)]
+            else:
+                pages = notification_pages(notification, reference_token)
             item = {
                 "notification": notification.to_dict(),
-                "message": format_notification(notification, reference_token=reference_token),
+                "message": pages[0],
+                "remaining_pages": pages[1:],
                 "attempts": 0,
                 "next_attempt_at": notification.created_at.isoformat(),
             }
+            if (os.environ.get("CODEX_QQ_REPLY_IMAGES", "1") == "1" and reference_token
+                    and mode in ("auto", "image") and (not long_auto or long_mode == "image")
+                    and hasattr(self.sender, "send_image")):
+                plan = image_plan(notification, reference_token, force=mode == "image", theme=prefs.get("imageTheme", "system"))
+                if plan:
+                    # Never evict existing notifications just to cache rendered images.
+                    _, pending_bytes = self._pending_entries()
+                    if pending_bytes + len(json.dumps(plan)) + 2_000_000 < MAX_PENDING_BYTES:
+                        item.update(plan)
             encoded_size = len(json.dumps(item, ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8'))
             self._enforce_pending_limits(incoming_bytes=encoded_size)
             atomic_write_json(self.pending / name, item)
@@ -498,12 +666,52 @@ class NotificationDispatcher:
                 continue
         return retired
 
+    def _send_page(self, item: dict) -> tuple[bool, str]:
+        if item.get("image_summary"):
+            return self.sender.send(item["image_summary"])
+        if item.get("images"):
+            try:
+                ok, detail = self.sender.send_image(
+                    base64.b64decode(item["images"][0], validate=True),
+                    item["notification"]["session_id"], item["image_token"])
+            except (ValueError, OSError):
+                ok, detail = False, "image preparation failed"
+            if ok or is_local_api_delivery_error(detail):
+                return ok, detail
+            # Keep the original Markdown pages until all images have receipts.
+            # On a media failure send the full text, never lose the remaining body.
+            item.pop("images")
+            item.pop("image_token")
+            item["image_fallback"] = True
+        return self.sender.send(str(item.get("message") or ""))
+
+    @staticmethod
+    def _advance_page(item: dict) -> bool:
+        if item.pop("image_summary", None):
+            return True
+        if item.get("images"):
+            item["images"].pop(0)
+            if item["images"]:
+                return True
+            item.pop("images")
+            item.pop("image_token")
+            item["remaining_pages"] = []
+            return False
+        if item.get("remaining_pages"):
+            item["message"] = item["remaining_pages"].pop(0)
+            return True
+        return False
+
     def flush(self, *, max_items: int = 1) -> int:
         if self.settings.mode != "cc-connect":
             return 0
         # Bound legacy queues left by an older build before creating the scan
         # list. New queues are kept below the same limits by emit().
         self._enforce_pending_limits()
+        if self._unrecorded_page is not None:
+            path, item = self._unrecorded_page
+            atomic_write_json(path, item)
+            self._unrecorded_page = None
         if self._unrecorded_success is not None:
             path, item = self._unrecorded_success
             if not self._persist_success(path, item):
@@ -522,7 +730,15 @@ class NotificationDispatcher:
                 pending_rows.append((created.astimezone(timezone.utc), due.astimezone(timezone.utc), path, item))
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 pending_rows.append((datetime.max.replace(tzinfo=timezone.utc), datetime.min.replace(tzinfo=timezone.utc), path, None))
-        pending_rows.sort(key=lambda row: (row[0], row[1], row[2].name))
+        # Reserve gaps between pages only for completion notices. Failed
+        # sends in backoff must not stall unrelated conversations.
+        def priority(row):
+            created, due, path, item = row
+            continuing = isinstance(item, dict) and item.get("continuing") and not item.get("attempts")
+            return (not continuing, created, due, path.name)
+
+        pending_rows.sort(key=priority)
+        completion_reserved = False
         for _created, _due, path, loaded_item in pending_rows:
             if attempted >= max_items:
                 break
@@ -543,10 +759,16 @@ class NotificationDispatcher:
                     self._retire_async_notice(path, note, 'process-exit-notifications-disabled')
                     continue
                 next_attempt = datetime.fromisoformat(str(item.get("next_attempt_at")).replace("Z", "+00:00")).astimezone(timezone.utc)
+                completed = isinstance(note, dict) and note.get("state") == TurnState.COMPLETED.value
+                if completed and completion_reserved:
+                    continue
                 if next_attempt > now:
+                    if (completed and item.get("continuing") and not item.get("attempts")
+                            and next_attempt - now <= timedelta(seconds=4)):
+                        completion_reserved = True
                     continue
                 attempted += 1
-                success, detail = self.sender.send(str(item.get("message") or ""))
+                success, detail = self._send_page(item)
                 if not success and is_local_api_delivery_error(detail):
                     monotonic_now = time.monotonic()
                     if (
@@ -568,7 +790,7 @@ class NotificationDispatcher:
                             },
                         )
                         if recovered:
-                            success, detail = self.sender.send(str(item.get("message") or ""))
+                            success, detail = self._send_page(item)
                         else:
                             detail = f"{detail}; 自动恢复失败：{recovery_detail}"
                 attempts = int(item.get("attempts", 0)) + 1
@@ -588,19 +810,32 @@ class NotificationDispatcher:
                     pass
                 attempted += 1
                 continue
+            more = self._advance_page(item) if success else False
             try:
                 append_json_line(
                     self.delivery_log,
-                    {"at": now.isoformat(), "item": path.name, "event": "delivery", "success": success,
+                    {"at": now.isoformat(), "item": path.name, "event": "page" if more else "delivery",
+                     "image_fallback": bool(item.get("image_fallback")), "success": success,
                      "attempt": attempts, "detail": detail},
                 )
             except OSError:
                 # The pending record below still gets a durable sent marker.
                 pass
             if success:
+                if more:
+                    completion_reserved = True
+                    item["continuing"] = True
+                    item["attempts"] = 0
+                    item.pop("last_error", None)
+                    item["next_attempt_at"] = (datetime.now(timezone.utc) + timedelta(seconds=3.2)).isoformat()
+                    self._unrecorded_page = (path, item)
+                    atomic_write_json(path, item)
+                    self._unrecorded_page = None
+                    continue
                 # Persist the external success before archive movement. If a
                 # Windows scanner holds the file, the next process only retries
                 # the rename and never sends the notification again.
+                item.pop("continuing", None)
                 item['delivery_state'] = 'sent'
                 item['sent_at'] = now.isoformat()
                 if not self._persist_success(path, item):
