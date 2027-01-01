@@ -18,6 +18,7 @@ Python 模块默认位于 `src/codex_desktop_weixin/`。
 | 安装、续接、本人绑定 | [安装指南](docs/agent-install.md)；`tools/install_app.py`、`tools/configure.py`、`tools/setup_process.py` |
 | 托盘、自启、生命周期 | `resident_app.py`、`win_tray.py`、`installer.py` |
 | 监听、状态、投递 | `monitor.py`、`tailer.py`、`state_machine.py`、`notifier.py`、`delivery_ledger.py` |
+| 项目归属、列表与搜索 | `project_catalog.py`、`control_catalog.py`、`metadata.py` |
 | 引用、原生控制与文案 | `control_router.py`、`qq_desktop_bridge.py`、`control_backend.py`、`native_app_tools.py`；[动作参考](docs/reply-action-reference.md) |
 | 桌面应用与接管 | `desktop-app/`、`desktop_bridge.py`、`desktop_migration.py`；本机状态查 `PROJECT_STATUS.md` |
 | 网关、构建与发布 | `vendor/cc-connect/`、`tools/`、`.github/workflows/`；[开发说明](docs/development.md) |

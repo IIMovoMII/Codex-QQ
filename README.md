@@ -23,7 +23,7 @@ Windows 助手在托盘监听 **Codex Desktop**。任务完成、出错或需要
 你让 Codex 检查一个项目，合上手机去做别的事。过一会儿，QQ 收到：
 
 ~~~text
-✅ 【个人网站】Codex 任务已完成
+✅ ［个人网站］【检查登录页面】Codex 任务已完成
 
 登录问题已修复，相关测试通过。
 
@@ -72,7 +72,7 @@ Windows 助手在托盘监听 **Codex Desktop**。任务完成、出错或需要
 
 安装包内置 Python 和配套网关，使用 Windows WebView2；日常运行无需 Node、开发服务器或单独安装 Python。
 
-1.1.0 至 1.1.2 用户可在“设置 → 更新”升级，1.0.3 用户可从侧栏“更新”升级。1.0.2 及更早版本请等任务和通知投递结束，从托盘退出 QQ 助手，再运行新版 EXE 覆盖安装一次。升级保留已有绑定和数据。
+**已有安装**　打开“设置 → 更新”，点击“检查更新”。等任务和通知投递结束后再安装，原有绑定和设置会保留。[升级步骤](docs/install.md#更新桌面应用) · [更新遇到问题](docs/troubleshooting.md#应用内无法更新)
 
 [下载 1.1.3 中文安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.3/CodexQQ-Setup-1.1.3-windows-x64.exe) · [发行说明与校验文件](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.3) · [安装指南](docs/install.md) · [桌面开发说明](desktop-app/README.md)
 
@@ -136,13 +136,13 @@ QQ 的消息额度、频率和可见性受平台规则影响；“接口接受�
 
 开发与排错先看[长期维护入口](MAINTENANCE.md)，快速定位源码、测试与当前功能边界。
 
-日常快速回归（与 CI 相同）：
+以下命令可在本地运行 CI 中的核心流程测试。
 
 ~~~powershell
 py -3 -X utf8 -m unittest discover -s tests -p "test_smoke.py" -v
 ~~~
 
-发布前全量隔离回归：
+发布前还要运行完整的 Python 回归测试。
 
 ~~~powershell
 py -3 -X utf8 -m unittest discover -s tests -v

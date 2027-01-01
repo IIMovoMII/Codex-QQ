@@ -1,6 +1,6 @@
-# 首次安装
+# 安装与更新
 
-Codex QQ 助手提供中文安装器和图形配置向导。已有源码安装可继续使用本文末尾的入口。[下载 1.1.3 中文安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.3/CodexQQ-Setup-1.1.3-windows-x64.exe)
+首次使用请[下载中文桌面安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.3/CodexQQ-Setup-1.1.3-windows-x64.exe)。已安装的用户请直接看[更新桌面应用](#更新桌面应用)。原有[源码安装](#源码安装)可继续使用。
 
 ## 准备
 
@@ -11,11 +11,17 @@ Codex QQ 助手提供中文安装器和图形配置向导。已有源码安装�
 
 首次绑定通过本人 QQ 私聊进行。AppSecret 只在本机配置窗口输入；不要发给智能体、QQ 或 GitHub。群聊在绑定完成后按[使用手册](usage.md)逐个授权，默认关闭。
 
+## 更新桌面应用
+
+1. 打开“设置 → 更新”，点击“检查更新”。发现新版后点击“下载更新”。
+2. 看到“签名已验证”后，等 Codex 任务、排队消息和通知投递结束，并完成正在进行的配置。
+3. 点击“重启助手并安装…”，在确认窗口选择“重启并安装”。助手重启后，在同一页核对版本，到“概览”确认连接状态。
+
+升级会保留 QQ 绑定、设置和运行数据，无需卸载。找不到入口、检查不到新版或安装被暂缓时，请看[应用内无法更新](troubleshooting.md#应用内无法更新)。
+
 ## 中文桌面安装器
 
 下载 `CodexQQ-Setup-1.1.3-windows-x64.exe` 后，可用 `Get-FileHash .\CodexQQ-Setup-1.1.3-windows-x64.exe -Algorithm SHA256` 与 `SHA256SUMS.txt` 核对。同页提供应用更新签名、许可证和发行说明。[GitHub 发行页面](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.3)
-
-1.1.0 至 1.1.2 用户可在“设置 → 更新”升级，1.0.3 用户可在侧栏的“更新”页升级。1.0.2 及更早版本使用旧签名，请等任务和通知投递结束，从托盘退出 QQ 助手，再运行新版 EXE 覆盖安装一次。已有 QQ 绑定和运行数据会保留。
 
 运行安装器，按中文提示安装到当前用户目录。默认程序路径为 `%LOCALAPPDATA%\Programs\CodexQQ`；日常使用开始菜单中的“Codex QQ 助手”。程序目录内的运行组件需完整保留。
 
@@ -69,7 +75,7 @@ Codex QQ 助手提供中文安装器和图形配置向导。已有源码安装�
 | 助手配置、状态与通知 | `%LOCALAPPDATA%\CodexDesktopWeixin` |
 | QQ 网关状态 | `%LOCALAPPDATA%\CodexCC` |
 
-历史目录名保留兼容，并不代表安装微信。需要排错时打开“帮助与诊断”，先预览脱敏摘要再复制或导出；不上传密钥、配置全文或原始网关日志。已有安装升级见[开发与维护](development.md#更新已有安装)。
+历史目录名保留兼容，并不代表安装微信。需要排错时打开“帮助与诊断”，先预览脱敏摘要再复制或导出；不上传密钥、配置全文或原始网关日志。如需移动源码安装目录，请按[迁移说明](development.md#更新已有安装)同步路径。
 
 ## 启动、退出、自启与卸载
 
