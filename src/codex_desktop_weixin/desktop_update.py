@@ -9,13 +9,24 @@ from pathlib import Path
 from package_install import InstallTransaction, regular, sha
 from runtime_io import atomic_write_json
 
+
 class UpdateReceipt:
     def __init__(self, data: Path, executable: Path, operations):
         self.path = data / 'state/desktop-update.json'
         self.root = executable.parent
         self.operations = operations
+        self._staged: dict | None = None
 
-    def prepare(self, operation: str, params: dict) -> dict:
+    def pending(self) -> bool:
+        try:
+            return self.read()['status'] == 'pending'
+        except FileNotFoundError:
+            return False
+
+    def validate(self, params: dict) -> None:
+        if set(params) - {'version', 'sourceVersion', 'sha256', 'confirmOnShutdown'} or (
+                'confirmOnShutdown' in params and params['confirmOnShutdown'] is not True):
+            raise ValueError('update_parameters_invalid')
         version, source, digest = (params.get(k) for k in ('version', 'sourceVersion', 'sha256'))
         if any(not isinstance(v, str) or not re.fullmatch(r'\d+\.\d+\.\d+', v) for v in (version, source)):
             raise ValueError('update_version_invalid')
@@ -24,12 +35,50 @@ class UpdateReceipt:
         installed = json.loads((self.root / 'build-manifest.json').read_text(encoding='utf-8'))
         if installed.get('version') != source or tuple(map(int, version.split('.'))) <= tuple(map(int, source.split('.'))):
             raise ValueError('update_version_not_newer')
-        if self.path.exists() and self.read().get('status') == 'pending':
+        if self.pending():
             raise ValueError('update_already_pending')
-        value = dict(operationId=operation, sourceVersion=source, targetVersion=version,
-                     sha256=digest, status='pending', preparedAt=time.time())
-        atomic_write_json(self.path, value)
+
+    def prepare(self, operation: str, params: dict) -> dict:
+        # Revalidate the installed version under the lifetime lock after stop.
+        self.validate(params)
+        version = params['version']
+        value = dict(operationId=operation, sourceVersion=params['sourceVersion'], targetVersion=version,
+                     sha256=params['sha256'], status='pending', preparedAt=time.time(),
+                     journalCommitRequired=True)
+        # A legacy host does not identify the installation on shutdown. Its
+        # intent must be protected as soon as the preparation is published.
+        deferred = params.get('confirmOnShutdown') is True
+        if deferred:
+            value['confirmOnShutdown'] = True
+
+        def publish():
+            if self.pending():
+                raise ValueError('update_already_pending')
+            atomic_write_json(self.path, value)
+
+        self.operations.arm_update(operation, params, publish, defer=deferred)
+        if deferred:
+            self._staged = value
         return {'update': {'status': 'prepared', 'version': version}}
+
+    @staticmethod
+    def _params(value: dict) -> dict:
+        params = dict(version=value['targetVersion'], sourceVersion=value['sourceVersion'], sha256=value['sha256'])
+        if value.get('confirmOnShutdown') is True:
+            params['confirmOnShutdown'] = True
+        return params
+
+    def authorize(self, operation: str) -> None:
+        value = self._staged
+        if value is None or value['operationId'] != operation:
+            raise ValueError('update_operation_mismatch')
+
+        def verify():
+            if self.read() != value:
+                raise ValueError('update_receipt_changed')
+
+        self.operations.arm_update(operation, self._params(value), verify)
+        self._staged = None
 
     def read(self):
         if self.path.stat().st_size > 8192:
@@ -39,21 +88,26 @@ class UpdateReceipt:
             raise ValueError('update_receipt_invalid')
         return value
 
-    def finish(self, value, status, error=None):
+    def finish(self, value, status, error=None) -> bool:
         operation = value['operationId']
         response = dict(requestId=operation, operationId=operation, status='unknown' if error else 'confirmed', preview=False)
         if error:
             response['errorCode'] = error
         else:
             response['data'] = {'update': {'status': status, 'version': value['targetVersion']}}
-        self.operations.finish(operation, response)
-        atomic_write_json(self.path, {**value, 'status': status, 'finishedAt': time.time()})
+
+        def publish():
+            atomic_write_json(self.path, {**value, 'status': status, 'finishedAt': time.time()})
+
+        return self.operations.finish_update(operation, self._params(value), response,
+                                             current=lambda: self.read() == value, publish=publish)
 
     def fail(self, operation):
         value = self.read()
         if value['operationId'] != operation or value['status'] != 'pending':
             raise ValueError('update_operation_mismatch')
-        self.finish(value, 'failed', 'update_install_not_confirmed')
+        if not self.finish(value, 'failed', 'update_install_not_confirmed'):
+            raise ValueError('update_operation_mismatch')
 
     def storage(self, *, clean=False):
         tx = InstallTransaction(self.root)
@@ -102,7 +156,24 @@ class UpdateReceipt:
         if not self.path.exists():
             return
         value = self.read()
-        if value['status'] != 'pending':
+        if value['status'] != 'pending' or self._staged == value:
+            return
+        if value.get('journalCommitRequired') is True:
+            # An interrupted reservation proves no authorization was issued:
+            # a legacy host needs a committed preparation, a new one also
+            # requires a committed, matching shutdown acknowledgement.
+            params = self._params(value)
+
+            def abandon():
+                if self.read() == value:
+                    atomic_write_json(self.path, {**value, 'status': 'interrupted', 'finishedAt': time.time()})
+
+            if self.operations.recover_preflight(value['operationId'], params, abandon):
+                return
+        # A process can exit after recording the host's explicit abort but
+        # before updating the marker. Recheck the entire operation in finish.
+        if self.operations.get(value['operationId']).get('errorCode') == 'update_install_not_confirmed':
+            self.finish(value, 'failed', 'update_install_not_confirmed')
             return
         manifest = json.loads((self.root / 'build-manifest.json').read_text(encoding='utf-8'))
         try:
@@ -114,7 +185,8 @@ class UpdateReceipt:
         if transaction.get('incomingVersion') != value['targetVersion']:
             return
         if manifest.get('version') == value['targetVersion'] and transaction['stage'] == 'committed':
-            self.finish(value, 'installed')
+            if not self.finish(value, 'installed'):
+                return
             try:
                 self.storage(clean=True)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):

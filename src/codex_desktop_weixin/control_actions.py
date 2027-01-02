@@ -109,6 +109,8 @@ def request_payload(request: dict, text: str) -> dict:
             raise ValueError('答案包含损坏字符，未提交；请重新发送原文。') from error
         options = question.get('options') or []
         if value.isdigit() and options:
+            if not value.isdecimal():
+                raise ValueError('请用原问题的十进制选项序号回答。')
             index = int(value) - 1
             if not 0 <= index < len(options):
                 raise ValueError('答案序号不在原问题的选项里。')

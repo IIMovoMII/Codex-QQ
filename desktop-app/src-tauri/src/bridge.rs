@@ -23,9 +23,22 @@ impl ServiceBridge {
             Err(error) => Err(error.clone()),
         }
     }
-    pub fn shutdown(&mut self) {
-        if let Ok(bridge) = &mut self.0 {
-            bridge.shutdown();
+    pub fn shutdown(&mut self) -> bool {
+        self.stop(None)
+    }
+    pub fn shutdown_for_update(&mut self, operation: &str) -> bool {
+        self.stop(Some(operation))
+    }
+    fn stop(&mut self, operation: Option<&str>) -> bool {
+        match &mut self.0 {
+            Ok(bridge) => bridge.shutdown(operation),
+            Err(_) => false,
+        }
+    }
+    pub fn exited(&mut self) -> bool {
+        match &mut self.0 {
+            Ok(bridge) => bridge.child.try_wait().ok().flatten().is_some(),
+            Err(_) => true,
         }
     }
 }
@@ -49,6 +62,26 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
     }
     Ok(line)
 }
+fn ensure_ready(response: &serde_json::Value) -> Result<(), String> {
+    if response["status"] == "confirmed" && response["data"]["ready"] == true {
+        Ok(())
+    } else {
+        Err("助手启动恢复尚未确认，请检查配置并重启助手".into())
+    }
+}
+
+fn stopped_cleanly(
+    response: &serde_json::Value,
+    exited_successfully: bool,
+    operation: Option<&str>,
+) -> bool {
+    exited_successfully
+        && operation.is_none_or(|id| response["data"]["updateOperationId"] == id)
+        && response["status"] == "confirmed"
+        && response["preview"] == false
+        && response["data"]["stopped"] == true
+}
+
 impl PythonBridge {
     pub fn spawn(app: &AppHandle) -> Result<Self, String> {
         #[cfg(not(debug_assertions))]
@@ -173,7 +206,8 @@ impl PythonBridge {
             #[cfg(windows)]
             _job: job,
         };
-        bridge.request(serde_json::json!({"command":"host_ready", "params":{}}))?;
+        let response = bridge.request(serde_json::json!({"command":"host_ready", "params":{}}))?;
+        ensure_ready(&response)?;
         Ok(bridge)
     }
     pub fn request(&mut self, request: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -229,36 +263,87 @@ impl PythonBridge {
             format!("服务回执未确认（{id}），请重开应用核对结果；不会自动重发")
         })
     }
-    pub fn shutdown(&mut self) {
+    // Ordinary exit still cleans up a stuck child. Only an acknowledged,
+    // successful exit can authorize launching the installer.
+    fn shutdown(&mut self, operation: Option<&str>) -> bool {
         if self.child.try_wait().ok().flatten().is_some() {
-            return;
+            return false;
         }
-        if self.healthy {
-            let _ = self.request_with_timeout(
-                serde_json::json!({"command":"shutdown","params":{}}),
-                Duration::from_secs(15),
-            );
-        }
+        let params = match operation {
+            Some(id) => serde_json::json!({"updateOperationId":id}),
+            None => serde_json::json!({}),
+        };
+        let reply = self.request_with_timeout(
+            serde_json::json!({"command":"shutdown","params":params}),
+            Duration::from_secs(15),
+        );
+        self.healthy = false;
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if self.child.try_wait().ok().flatten().is_some() {
-                return;
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return reply
+                    .is_ok_and(|value| stopped_cleanly(&value, status.success(), operation));
             }
             std::thread::sleep(Duration::from_millis(40));
         }
         // Child is the handle returned by our spawn, never a looked-up PID.
-        let _ = self.child.kill();
+        if self.child.kill().is_ok() {
+            let _ = self.child.wait();
+        }
+        false
     }
 }
 impl Drop for PythonBridge {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown(None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_requires_confirmed_ready_handshake() {
+        use serde_json::json;
+        assert!(ensure_ready(&json!({"status":"confirmed","data":{"ready":true}})).is_ok());
+        for response in [
+            json!({"status":"unknown","data":{"ready":true}}),
+            json!({"status":"confirmed","data":{"ready":false}}),
+            json!({"status":"confirmed"}),
+            json!({"status":"confirmed","data":{"ready":"true"}}),
+        ] {
+            assert!(ensure_ready(&response).is_err());
+        }
+    }
+    #[test]
+    fn installation_requires_both_shutdown_ack_and_successful_exit() {
+        use serde_json::json;
+        let ack = json!({"status":"confirmed","preview":false,"data":{"stopped":true}});
+        assert!(stopped_cleanly(&ack, true, None));
+        assert!(!stopped_cleanly(&ack, false, None));
+        for response in [
+            json!({"preview":false,"status":"unknown","data":{"stopped":true}}),
+            json!({"preview":false,"status":"confirmed","data":{"stopped":"true"}}),
+            json!({"preview":false,"status":"confirmed","data":{"stopped":false}}),
+            json!({"preview":false,"status":"confirmed"}),
+            json!({"status":"confirmed","preview":true,"data":{"stopped":true}}),
+        ] {
+            assert!(!stopped_cleanly(&response, true, None));
+        }
+    }
+
+    #[test]
+    fn plain_or_unrelated_shutdown_does_not_authorize_installation() {
+        let mut ack =
+            serde_json::json!({"status":"confirmed","preview":false,"data":{"stopped":true}});
+        assert!(!stopped_cleanly(&ack, true, Some("current")));
+        ack["data"]["updateOperationId"] = "current".into();
+        assert!(!stopped_cleanly(&ack, true, Some("other")));
+        assert!(!stopped_cleanly(&ack, false, Some("current")));
+        assert!(stopped_cleanly(&ack, true, Some("current")));
+    }
+
     #[test]
     fn rejects_truncated_and_oversized_frames() {
         assert!(read_frame(&mut &b"{}"[..]).is_err());

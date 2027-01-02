@@ -2,6 +2,13 @@ import type { Command, CommandResult, Preferences, SetupState, Snapshot } from '
 
 export const isNative = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
+export function runtimeStopMessage(code?: string) {
+  if (code === 'configuration_recovery_required') return '配置切换尚未完成。请退出助手后重新打开，核对当前身份。';
+  return code === 'runtime_stop_not_confirmed'
+    ? '尚未确认助手已停止监听。请等当前操作结束，核对助手状态后再试。'
+    : '';
+}
+
 /** The browser adapter only drives synthetic preview state. No local HTTP control port. */
 export async function execute(command: Command, params: Record<string, unknown> = {}): Promise<CommandResult> {
   const requestId = crypto.randomUUID();

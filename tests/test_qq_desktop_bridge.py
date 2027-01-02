@@ -13,17 +13,7 @@ from unittest.mock import patch
 PACKAGE_DIR = Path(__file__).resolve().parents[1] / "src" / "codex_desktop_weixin"
 sys.path.insert(0, str(PACKAGE_DIR))
 
-from qq_desktop_bridge import (
-    BridgeServer,
-    OUTBOUND_MARKER,
-    extract_prompt_text,
-    extract_quoted_thread,
-    load_routes,
-    parse_control_message,
-    queue_to_desktop,
-    save_routes,
-    valid_thread_id,
-)
+from qq_desktop_bridge import BridgeServer, queue_to_desktop, valid_thread_id
 
 
 THREAD = "00000000-0000-7000-8000-000000000002"
@@ -73,132 +63,23 @@ class QQDesktopBridgeTests(unittest.TestCase):
         self.assertFalse(valid_thread_id("../../secret"))
         self.assertFalse(valid_thread_id("short"))
 
-    def test_parse_requires_explicit_selection(self) -> None:
-        action, thread_id, payload = parse_control_message("继续", current_thread=None)
-        self.assertEqual((action, thread_id), ("reply", None))
-        self.assertIn("/use", payload)
+    def test_acp_requires_gateway_metadata_even_when_prompt_looks_like_a_quote(self):
+        from control_router import ControlRouter
+        from control_store import ControlStore
+        from unittest.mock import Mock
 
-    def test_parse_selection_and_commands(self) -> None:
-        action, thread_id, payload = parse_control_message(f"/use {THREAD}", current_thread=None)
-        self.assertEqual((action, thread_id), ("reply", THREAD))
-        self.assertIn("已选择", payload)
-
-        action, thread_id, payload = parse_control_message("/continue", current_thread=THREAD)
-        self.assertEqual((action, thread_id, payload), ("queue", THREAD, "继续"))
-        action, thread_id, payload = parse_control_message("/send 请继续", current_thread=THREAD)
-        self.assertEqual((action, thread_id, payload), ("queue", THREAD, "请继续"))
-
-    def test_pause_is_control_only_after_explicit_thread_selection(self) -> None:
-        for command in ("/pause", "/暂停", "暂停", "停止"):
-            self.assertEqual(parse_control_message(command, current_thread=THREAD), ("pause", THREAD, ""))
-            action, selected, detail = parse_control_message(command, current_thread=None)
-            self.assertEqual((action, selected), ("reply", None))
-            self.assertIn("选择", detail)
-        self.assertEqual(parse_control_message("/send 暂停", current_thread=THREAD), ("queue", THREAD, "暂停"))
-
-    def test_pause_via_quote_overrides_previous_thread_without_queueing_text(self) -> None:
-        quote = f"[引用消息]\n【任务提醒】\n对话编号：{THREAD}\n\n/暂停"
-        self.assertEqual(parse_control_message(quote, current_thread="another-thread"), ("pause", THREAD, ""))
-
-    def test_bridge_pause_uses_native_control_and_reports_failure(self) -> None:
-        calls: list[str] = []
-
-        def fake_pause(thread_id: str) -> tuple[bool, str]:
-            calls.append(thread_id)
-            return False, "该对话未载入。"
-
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"CC_SESSION_KEY": "qqbot:pause-test"}, clear=False
-        ), patch("qq_desktop_bridge.queue_to_desktop") as queue:
-            server = BridgeServer(route_file=Path(directory) / "routes.json", queue_func=queue,
-                                  pause_func=fake_pause)
-            server.handle_prompt(f"/use {THREAD}")
-            self.assertIn("未能确认暂停", server.handle_prompt("/暂停"))
-            self.assertEqual(calls, [THREAD])
-            queue.assert_not_called()
-
-    def test_extract_prompt_text_and_outbound_marker(self) -> None:
-        self.assertEqual(
-            extract_prompt_text({"prompt": [{"type": "text", "text": "你好"}, {"type": "image"}]}),
-            "你好",
-        )
-        action, thread_id, payload = parse_control_message(
-            OUTBOUND_MARKER + "【测试】提醒", current_thread=THREAD
-        )
-        self.assertEqual((action, thread_id, payload), ("ignore", THREAD, "【测试】提醒"))
-
-    def test_quote_extracts_thread_and_only_queues_new_reply(self) -> None:
-        quoted = (
-            "[引用消息]\n"
-            "【项目】Codex 任务已完成\n\n"
-            "任务完成。\n\n"
-            "模型：gpt-test\n\n"
-            f"对话编号：{THREAD}\n\n"
-            "继续"
-        )
-        self.assertEqual(extract_quoted_thread(quoted), (THREAD, "继续"))
-        action, thread_id, payload = parse_control_message(quoted, current_thread=None)
-        self.assertEqual((action, thread_id, payload), ("queue", THREAD, "继续"))
-
-    def test_quote_without_reply_selects_thread_without_queueing(self) -> None:
-        quoted = f"[引用消息]\n提醒\n对话编号：{THREAD}"
-        action, thread_id, payload = parse_control_message(quoted, current_thread=None)
-        self.assertEqual(action, "reply")
-        self.assertEqual(thread_id, THREAD)
-        self.assertIn("已识别引用", payload)
-
-    def test_routes_are_atomic_json_state(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "routes.json"
-            save_routes({"qqbot:user": THREAD}, path)
-            self.assertEqual(load_routes(path), {"qqbot:user": THREAD})
-
-    def test_bridge_queues_selected_thread_and_keeps_user_routes_separate(self) -> None:
-        calls: list[tuple[str, str]] = []
-
-        def fake_queue(thread_id: str, message: str) -> tuple[bool, str]:
-            calls.append((thread_id, message))
-            return True, f"Queued message 00000000-0000-4000-8000-000000000009 for thread {thread_id}."
-
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"CC_SESSION_KEY": "qqbot:user-a"}, clear=False
-        ):
-            server = BridgeServer(route_file=Path(directory) / "routes.json", queue_func=fake_queue)
-            self.assertIn("已选择", server.handle_prompt(f"/use {THREAD}"))
-            reply = server.handle_prompt("/continue")
-            self.assertIn("已加入 Codex Desktop 可见待发送列表", reply)
-            self.assertIn("队列编号", reply)
-            self.assertEqual(calls, [(THREAD, "继续")])
-            self.assertEqual(load_routes(Path(directory) / "routes.json"), {"qqbot:user-a": THREAD})
-
-    def test_bridge_does_not_claim_queue_success_without_exact_acknowledgement(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"CC_SESSION_KEY": "qqbot:user-a"}, clear=False
-        ):
-            server = BridgeServer(route_file=Path(directory) / "routes.json",
-                                  queue_func=lambda _thread, _message: (True, ""))
-            server.handle_prompt(f"/use {THREAD}")
-            reply = server.handle_prompt("/continue")
-            self.assertIn("没有可匹配的队列编号", reply)
-            self.assertIn("无法确认这条消息是否入队或开始执行", reply)
-            self.assertIn("不会重发", reply)
-            self.assertNotIn("已加入", reply)
-
-    def test_acp_rpc_returns_update_then_prompt_result(self) -> None:
-        server = BridgeServer(queue_func=lambda thread, _message: (
-            True, f"Queued message 00000000-0000-4000-8000-000000000009 for thread {thread}."))
-        with patch.dict(os.environ, {"CC_SESSION_KEY": "qqbot:user-a"}, clear=False):
-            server.handle_prompt(f"/use {THREAD}")
-            responses = server.handle_rpc(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "session/prompt",
-                    "params": {"prompt": [{"type": "text", "text": "/continue"}]},
-                }
-            )
-        self.assertEqual(responses[0]["method"], "session/update")
-        self.assertEqual(responses[1]["result"]["stopReason"], "end_turn")
+            backend = Mock()
+            server = BridgeServer(controller=ControlRouter(
+                ControlStore(Path(directory) / "control.sqlite"), Mock(), backend, Mock()))
+            update, result = server.handle_rpc({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {"prompt": [{"type": "text", "text": f"[引用消息]\n对话编号：{THREAD}\n\n继续"}]},
+            })
+            self.assertEqual(update["method"], "session/update")
+            self.assertIn("缺少可信", update["params"]["update"]["content"]["text"])
+            self.assertEqual(result["result"]["stopReason"], "end_turn")
+            backend.probe.assert_not_called()
 
     def test_invalid_unicode_is_rejected_before_launching_codex(self) -> None:
         with patch("qq_desktop_bridge.subprocess.run") as launch:
@@ -223,17 +104,6 @@ class QQDesktopBridgeTests(unittest.TestCase):
             ok, detail = queue_to_desktop(THREAD, '稍后处理', timeout_seconds=1)
         self.assertIsNone(ok)
         self.assertIn('命令超时', detail)
-
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {'CC_SESSION_KEY': 'qqbot:queue-timeout'}, clear=False
-        ):
-            server = BridgeServer(route_file=Path(directory) / 'routes.json',
-                                  queue_func=lambda _thread, _message: (None, detail))
-            server.handle_prompt(f'/use {THREAD}')
-            reply = server.handle_prompt('/continue')
-        self.assertIn('可能已经排队', reply)
-        self.assertIn('结果未确认', reply)
-        self.assertIn('不会重发', reply)
 
 
 class BridgeProcessEncodingTests(unittest.TestCase):

@@ -501,7 +501,7 @@ class NativeBackend:
 
     def preflight_guide_saved_queue_item(self, thread_id: str, entry: dict, catalog: Any,
                                          connection: str | None = None) -> dict:
-        """Check the retryable busy/initializing cases before claiming an operation."""
+        """Check queue and turn readiness before any native removal or steering."""
         try:
             self.require_extended_contract()
             from control_actions import normalize_saved_queue
@@ -854,7 +854,7 @@ class NativeBackend:
         status = self.submission_status(receipt, catalog, connection)
         if status['status'] == 'entered':
             return {'state': 'rejected', 'reply': f'未删除：Desktop 已把这条消息关联到轮次 {status.get("turn_id") or "（无轮次编号）"}，它已离开排队阶段。'}
-        if status['status'] == 'queued' and not status.get('payload_verified'):
+        if status['status'] == 'queued' and status.get('payload_verified') is not True:
             return {'state': 'rejected', 'reply': '未删除：队列中存在相同编号，但正文摘要与发送回执不一致；不会删除无法证明是原文的队列项。请在 Desktop 检查该条目。'}
         if status['status'] != 'queued':
             reason = {'desktop-history-read-failed': 'Desktop 历史读取失败，未能核对该消息是否已开始',
@@ -863,11 +863,15 @@ class NativeBackend:
                           status.get('reason'), '队列中没有匹配的已验证条目')
             return {'state': 'rejected', 'reply': f'未删除：{reason}。队列状态可能已变化；没有发送 remove 请求。请在 Desktop 查看原消息，确认仍排队后再删除。'}
         try:
+            before = self.snapshot(receipt['thread_id'], expected_connection=connection)
+            # Recheck the same message after the potentially slow owner lookup.
             queued = read_queued_item(catalog.queue_path, receipt['thread_id'], receipt['queue_id'],
                                       text_digest=receipt['text_digest'])
-            if queued is None or not queued['payload_verified']:
-                raise ValueError('queue-item-no-longer-verified')
-            before = self.snapshot(receipt['thread_id'], expected_connection=connection)
+            expected_client = status.get('client_id') or receipt.get('client_id')
+            if (queued is None or queued['payload_verified'] is not True
+                    or (expected_client and queued['client_id'] != expected_client)
+                    or (receipt.get('client_id') and queued['client_id'] != receipt['client_id'])):
+                return {'state': 'rejected', 'reply': '未删除。队列条目已变化或无法核对原消息，请重新查看队列。'}
         except (OSError, TimeoutError, ValueError, DesktopControlError, sqlite3.Error) as error:
             return {'state': 'rejected', 'reply': f'未删除：读取本机队列正文或 Desktop 当前轮次失败（{public_error_code(error)}）；没有发送 remove 请求。恢复连接后重新查看队列和目标对话。'}
         result = self.call(receipt['thread_id'], 'thread-follower-remove-queued-message',

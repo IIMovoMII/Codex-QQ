@@ -11,6 +11,7 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 MAX_PATH = 260
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 WM_CLOSE = 0x0010
+ERROR_NO_MORE_FILES = 18
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -30,7 +31,7 @@ class PROCESSENTRY32W(ctypes.Structure):
 
 @dataclass(frozen=True)
 class ProcessStatus:
-    desktop_alive: bool
+    desktop_alive: bool | None  # None means Windows could not confirm presence or absence.
     app_server_alive: bool
 
 
@@ -52,7 +53,7 @@ def _snapshot() -> dict[int, tuple[int, str]]:
     close_handle.restype = wintypes.BOOL
 
     handle = create_snapshot(TH32CS_SNAPPROCESS, 0)
-    if handle == INVALID_HANDLE_VALUE:
+    if not handle or handle == INVALID_HANDLE_VALUE:
         return {}
     processes: dict[int, tuple[int, str]] = {}
     try:
@@ -63,6 +64,8 @@ def _snapshot() -> dict[int, tuple[int, str]]:
         while True:
             processes[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), str(entry.szExeFile).lower())
             if not next_process(handle, ctypes.byref(entry)):
+                if ctypes.get_last_error() != ERROR_NO_MORE_FILES:
+                    return {}  # A partial snapshot cannot prove absence.
                 break
     finally:
         close_handle(handle)
@@ -83,9 +86,23 @@ def _has_chatgpt_ancestor(pid: int, processes: dict[int, tuple[int, str]]) -> bo
     return False
 
 
-def get_codex_desktop_process_status() -> ProcessStatus:
+def _desktop_snapshot():
     processes = _snapshot()
-    roots = codex_desktop_root_pids(processes)
+    roots, unreadable = _desktop_roots(processes)
+    if unreadable:
+        # A candidate may have exited between enumeration and OpenProcess.
+        processes = _snapshot()
+        roots, unreadable = _desktop_roots(processes)
+    if not processes or unreadable:
+        raise OSError("desktop_processes_unknown")
+    return processes, roots
+
+
+def get_codex_desktop_process_status() -> ProcessStatus:
+    try:
+        processes, roots = _desktop_snapshot()
+    except OSError:
+        return ProcessStatus(None, False)
     desktop_alive = bool(roots)
     app_server_alive = any(
         name in ("codex.exe", "codex-code-mode-host.exe") and _has_any_ancestor(pid, roots, processes)
@@ -144,16 +161,27 @@ def _is_codex_desktop_image(image: str) -> bool:
     return any(marker in normalized for marker in ("\\openai.codex_", "\\openai.codex\\", "\\openai.codex-"))
 
 
+def confirmed_desktop_roots() -> set[int]:
+    return _desktop_snapshot()[1]
+
+
 def codex_desktop_root_pids(processes: dict[int, tuple[int, str]] | None = None) -> set[int]:
-    processes = processes or _snapshot()
+    roots, _ = _desktop_roots(_snapshot() if processes is None else processes)
+    return roots
+
+
+def _desktop_roots(processes: dict[int, tuple[int, str]]) -> tuple[set[int], bool]:
     result: set[int] = set()
+    unreadable = False
     for pid, (_, name) in processes.items():
         if name != "chatgpt.exe" or _has_chatgpt_ancestor(pid, processes):
             continue
         image = _process_image_path(pid).lower()
-        if _is_codex_desktop_image(image):
+        if not image:
+            unreadable = True
+        elif _is_codex_desktop_image(image):
             result.add(pid)
-    return result
+    return result, unreadable
 
 
 def request_codex_desktop_close() -> bool:

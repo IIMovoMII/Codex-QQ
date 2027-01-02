@@ -6,11 +6,14 @@ from control_contract import check_contract, supports_queue_command
 from desktop_control import (DesktopClient, DesktopControlError, WindowsDesktopPipe,
                              pipe_server_identity)
 from native_app_tools import NativeAppTools, desktop_identities
-from process_watch import codex_desktop_root_pids
+from process_watch import confirmed_desktop_roots
 
 
 def codex_connection_status(app_tools: NativeAppTools) -> str:
-    pids = codex_desktop_root_pids()
+    try:
+        pids = confirmed_desktop_roots()
+    except OSError:
+        return 'unknown'
     if not pids:
         return 'offline'
 
@@ -45,7 +48,7 @@ def qq_connection_status(data: Path):
     try:
         offset = int(state["log_offset"])
         return qq_log_status(data / 'logs/cc-connect.log', offset)
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return "unknown"
 
 

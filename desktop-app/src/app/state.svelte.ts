@@ -1,7 +1,6 @@
-import { execute, isNative, readSetup, readSnapshot } from '../bridge/client';
-import type { UpdateGuard, UpdateStorage, Command, Page, Preferences, Scenario, Snapshot, SetupState } from '../bridge/contracts';
-import { applyNativeTheme } from '../bridge/client';
-import { deliveriesFor, snapshotFor } from '../preview/fixtures';
+import { applyNativeTheme, execute, runtimeStopMessage, isNative, readSetup, readSnapshot } from '../bridge/client';
+import type { UpdateGuard, UpdateStorage, CommandResult, Command, Page, Preferences, Scenario, Snapshot, SetupState } from '../bridge/contracts';
+import { snapshotFor } from '../preview/fixtures';
 
 export const defaultPreferences: Preferences = {
   version: 1, theme: 'light', transparency: true, motion: true, quality: 'auto',
@@ -33,20 +32,29 @@ export function formatSize(bytes: number) {
   return bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KiB' : (bytes / 1048576).toFixed(1) + ' MiB';
 }
 
+type UpdateInfo = NonNullable<CommandResult['data']>['update'];
+
+function hasPackage(info: UpdateInfo) {
+  return typeof info?.version === 'string' && info.version.length > 0
+    && typeof info.packageId === 'string' && info.packageId.length > 0;
+}
+
+function isVerified(info: UpdateInfo) {
+  return info?.status === 'verified' && hasPackage(info)
+    && Number.isSafeInteger(info.bytes) && (info.bytes ?? 0) > 0;
+}
+
 class AppState {
   page = $state<Page>('overview');
   subroute = $state('');
   preferences = $state<Preferences>(isNative ? { ...defaultPreferences } : readPreferences());
   scenario = $state<Scenario>(initialScenario);
   snapshot = $state<Snapshot>(isNative ? { ...nativeInitial } : snapshotFor(initialScenario));
-  deliveries = $state(isNative ? [] : deliveriesFor(initialScenario));
+  notificationRefresh = $state(0);
   loaded = $state(!isNative);
   setup = $state<SetupState>({ phase: 'new', step: 0, ready: false });
   checks = $state<Record<string, boolean>>({});
-  deliveryTotal = $state(isNative ? 0 : deliveriesFor(initialScenario).length);
-  loadingDeliveries = $state(false);
   receiptUncertain = $state(false);
-  deliveriesLoaded = $state(!isNative);
   logs = $state<{ time: string; level: string; component: string; text: string }[]>([]);
   logsLoaded = $state(!isNative);
   pending = $state<string[]>([]);
@@ -70,14 +78,13 @@ class AppState {
   preview = !isNative;
   preferencesRevision = 0;
   private preferenceWrite = Promise.resolve();
+  autoSave = $state<'idle' | 'saving' | 'unconfirmed'>('idle');
   private toastTimer: ReturnType<typeof setTimeout> | undefined;
 
   setScenario(scenario: Scenario) {
     if (isNative) return;
     this.scenario = scenario;
     this.snapshot = snapshotFor(scenario);
-    this.deliveries = deliveriesFor(scenario);
-    this.deliveryTotal = this.deliveries.length;
     this.receiptUncertain = false;
     this.error = '';
     if (scenario === 'unconfigured') this.navigate('setup');
@@ -101,7 +108,9 @@ class AppState {
   }
   private applyPreferences(value: Partial<Preferences> & { revision?: number }) {
     for (const key of Object.keys(defaultPreferences) as (keyof Preferences)[]) {
-      if (key in value) (this.preferences as unknown as Record<string, unknown>)[key] = value[key];
+      if (!(key in value) || (key === 'automaticUpdates' && this.autoSave === 'saving')) continue;
+      if (key === 'automaticUpdates' || key === 'checkUpdates') this.preferences[key] = value[key] === true;
+      else (this.preferences as unknown as Record<string, unknown>)[key] = value[key];
     }
     this.preferencesRevision = value.revision ?? this.preferencesRevision;
   }
@@ -111,28 +120,35 @@ class AppState {
       this.snapshot = { ...this.snapshot, runtime: 'unknown', codex: 'unknown', qq: 'unknown', qqApi: 'unknown' };
     }
   }
-  async initialize() {
+  private openRequiredPage() {
+    if (this.snapshot.migrationRequired) this.navigate('recovery');
+    else if (!this.snapshot.configurationIssue && !this.setup.rebind &&
+             (!this.snapshot.configured || this.setup.step < 8)) this.navigate('setup');
+    else if (this.page === 'setup') this.navigate('overview');
+  }
+  async initialize(openPage = false) {
     if (!isNative) return;
+    const writes = this.preferenceWrite;
     try {
       const value = await readSnapshot();
       this.applySnapshot(value.snapshot);
-      this.applyPreferences(value.preferences);
+      if (writes === this.preferenceWrite) this.applyPreferences(value.preferences);
       void applyNativeTheme(this.preferences.theme).catch(() => {});
-      this.deliveries = [];
       this.setup = await readSetup();
       this.loaded = true;
-      await this.refreshDeliveries();
+      if (openPage) this.openRequiredPage();
     } catch (error) {
       this.loaded = false;
-      this.deliveriesLoaded = false;
       this.error = typeof error === 'string' ? error : '本机服务无法读取，请退出助手后重新打开；必要时修复安装。';
       this.snapshot = { ...nativeInitial };
-      this.deliveries = [];
       this.notify('无法读取本机助手状态；页面当前只显示待核对状态。', true);
     }
   }
   preference<K extends keyof Preferences>(key: K, value: Preferences[K]) {
-    if (key === 'automaticUpdates') {
+    const auto = key === 'automaticUpdates';
+    if (auto) {
+      if (this.autoSave === 'saving') return;
+      if (isNative) this.autoSave = 'saving';
       this.cancelWait();
       this.paused = false;
     }
@@ -143,20 +159,31 @@ class AppState {
       return;
     }
     this.preferenceWrite = this.preferenceWrite.then(async () => {
-      const result = await execute('patch_preferences', { [key]: value, expectedRevision: this.preferencesRevision });
-      if (result.status === 'confirmed' && result.data?.preferences) this.applyPreferences(result.data.preferences);
-      else {
+      const expectedRevision = this.preferencesRevision;
+      const result = await execute('patch_preferences', { [key]: value, expectedRevision });
+      const saved = result.data?.preferences;
+      if (result.status === 'confirmed' && saved && saved[key] === value && saved.revision === expectedRevision + 1) {
+        if (auto) this.autoSave = 'idle';
+        this.applyPreferences(saved);
+      } else {
+        if (auto) this.autoSave = 'unconfirmed';
         await this.initialize();
-        this.notify('偏好保存尚未确认，请重新核对。', true);
+        this.notify(result.errorCode === 'preferences_unreadable'
+          ? '无法读取偏好文件，已保留原文件。请检查文件格式和访问权限。'
+          : '偏好保存尚未确认，请重新核对。', true);
+        return;
       }
       if (key === 'theme') void applyNativeTheme(this.preferences.theme).catch(() => this.notify('外观已保存，原生标题栏暂未更新。', true));
     }).catch(() => {
+      if (auto) this.autoSave = 'unconfirmed';
       this.notify('偏好未能保存到本机。', true);
       return this.initialize();
     });
   }
   async run(command: Command, apply: () => void = () => {}, params: Record<string, unknown> = {}) {
     if (this.pending.includes(command)) return false;
+    // A refresh that began before a save can still carry the old auto-install flag.
+    const writes = this.autoSave === 'saving' ? null : this.preferenceWrite;
     this.pending = [...this.pending, command];
     this.error = '';
     if (command === 'apply_update') {
@@ -169,14 +196,17 @@ class AppState {
       if (command === 'apply_update') {
         this.update.operationId = result.operationId;
         const value = result.data?.update;
-        if (value?.status === 'waiting' || result.errorCode === 'update_wait_for_idle') {
+        if (result.status === 'confirmed' && value?.status === 'waiting' && value.guard?.allowed === false) {
           this.update.status = 'verified';
-          this.blocker = value?.guard || { allowed: false };
+          this.blocker = value.guard;
           return false;
         }
         this.cancelWait();
         this.blocker = undefined;
-        if (result.status !== 'confirmed') this.update.status = 'failure';
+        if (result.status !== 'confirmed' || value?.status !== 'installing') {
+          this.update.status = 'failure';
+          return false;
+        }
       }
       const missingSnapshot = !result.preview && (
         (command === 'check_connections' && !result.data?.snapshot) ||
@@ -185,7 +215,22 @@ class AppState {
       );
       if (result.status !== 'confirmed' || missingSnapshot) {
         this.invalidateConnections(command);
-        if (result.errorCode === 'codex_config_missing') {
+        if (result.errorCode === 'listener_restore_failed') {
+          await this.checkBindingAfterStop();
+          return false;
+        }
+        const stopMessage = runtimeStopMessage(result.errorCode);
+        if (stopMessage) {
+          this.error = stopMessage;
+        } else if (result.errorCode === 'binding_candidate_failed_original_preserved') {
+          this.error = '未能连接临时机器人，原绑定已保留。请检查网络和机器人配置。';
+        } else if (result.errorCode === 'configuration_validation_failed_original_preserved') {
+          this.error = '未能保存，请检查机器人密钥、沙箱环境和连接。原配置已保留。';
+        } else if (result.errorCode === 'different_robot_requires_explicit_rebinding') {
+          this.error = '当前机器人已变化。请重新检查连接后再编辑。';
+        } else if (result.errorCode === 'rebind_in_progress') {
+          this.error = '请先继续或放弃当前换绑。';
+        } else if (result.errorCode === 'codex_config_missing') {
           this.error = '未找到 Codex 配置文件。请先打开 Codex Desktop 完成初始化，再安装提醒钩子。';
         } else {
           this.error = `操作结果尚未确认（${result.operationId}），请先核对。`;
@@ -207,7 +252,7 @@ class AppState {
         try { await execute('open_known_folder', { folder: 'diagnostics' }); }
         catch { this.notify('诊断包已保存，目录未能自动打开。', true); }
       }
-      if (!result.preview && result.data?.preferences) {
+      if (!result.preview && result.data?.preferences && writes === this.preferenceWrite) {
         this.applyPreferences(result.data.preferences);
       }
       return true;
@@ -218,38 +263,53 @@ class AppState {
       return false;
     } finally { this.pending = this.pending.filter(item => item !== command); }
   }
+  async checkBindingAfterStop() {
+    // The binding might already be saved. Read it back before offering any action.
+    await this.initialize();
+    this.navigate('overview');
+    this.error = '未能恢复监听。请先核对当前 QQ 身份和助手状态，再启动助手。';
+    this.notify(this.error, true);
+  }
+  private postponeRebind = false;
+  hideSetup() {
+    if (this.pending.includes('begin_rebind')) this.postponeRebind = true;
+    else if (this.page === 'setup') void this.leaveSetup();
+  }
+  async beginRebind(params: Record<string, unknown> = {}) {
+    if (this.pending.includes('begin_rebind')) return false;
+    this.postponeRebind = false;
+    const ok = await this.run('begin_rebind', () => {
+      this.setup = { phase: 'pairing', step: 4, ready: true, rebind: true, appId: String(params.appId || this.snapshot.appId), sandbox: Boolean(params.sandbox ?? this.snapshot.sandbox) };
+    }, params);
+    if (!ok) return false;
+    if (this.postponeRebind) {
+      await this.leaveSetup();
+      return false;
+    }
+    return true;
+  }
+  async leaveSetup(discard = false) {
+    const command = discard ? 'cancel_pairing' : 'pause_pairing';
+    const ok = await this.run(command, () => {
+      if (discard) this.setup = { phase: 'configured', step: 8, ready: false };
+      else if (this.setup.rebind) this.setup = { ...this.setup, ready: false, step: Math.min(3, this.setup.step) };
+    });
+    if (!ok) {
+      this.notify(this.error || '未能核对配置进度，请检查连接和监听状态。', true);
+      return;
+    }
+    this.navigate('overview');
+    if (discard) this.notify('已放弃本次换绑，原绑定已保留。');
+  }
   async refresh(quiet = false) {
     if (!this.loaded && isNative) {
       this.error = '';
-      await this.initialize();
-      if (this.loaded && this.snapshot.migrationRequired) this.navigate('recovery');
-      else if (this.loaded && (!this.snapshot.configured || this.setup.step < 8)) this.navigate('setup');
+      await this.initialize(true);
       return;
     }
     const ok = await this.run('check_connections');
-    if (ok && isNative && !(quiet && this.page === 'notifications' && this.deliveries.length > 200)) {
-      await this.refreshDeliveries();
-    }
+    if (ok) this.notificationRefresh++;
     if (ok && !quiet) this.notify(this.preview ? '示例状态已重新核对' : '连接检查完成');
-  }
-  async refreshDeliveries(more = false) {
-    if (!isNative || this.loadingDeliveries) return;
-    this.loadingDeliveries = true;
-    try {
-      const result = await execute('list_notifications', { offset: more ? this.deliveries.length : 0, limit: 200 });
-      const rows = result.data?.deliveries;
-      if (result.status !== 'confirmed' || !Array.isArray(rows)) {
-        this.deliveriesLoaded = false;
-        return;
-      }
-      // Polling can overlap the page boundary when a new notification arrives.
-      const merged = new Map((more ? this.deliveries : []).map(item => [item.id, item]));
-      for (const item of rows) merged.set(item.id, item);
-      this.deliveries = [...merged.values()];
-      this.deliveryTotal = result.data?.total ?? this.deliveries.length;
-      this.deliveriesLoaded = true;
-    } catch { this.deliveriesLoaded = false; }
-    finally { this.loadingDeliveries = false; }
   }
   async refreshLogs() {
     if (!isNative) return;
@@ -277,7 +337,12 @@ class AppState {
       this.update.operationId = result.operationId;
       this.update.errorCode = result.errorCode || '';
       const value = result.data?.update;
-      if (result.status !== 'confirmed' || !value) { this.update.status = 'failure'; return; }
+      if (result.status !== 'confirmed' || !value ||
+          !(value.status === 'latest' || value.status === 'failure'
+            || (value.status === 'available' && hasPackage(value)) || isVerified(value))) {
+        this.update.status = 'failure';
+        return;
+      }
       this.update.unknownFailure = false;
       this.update.status = value.status;
       this.downloadBytes = value.bytes || 0;
@@ -295,12 +360,16 @@ class AppState {
     try {
       const result = await execute('download_update');
       this.update.operationId = result.operationId;
-      this.update.status = result.status === 'confirmed' ? 'verified' : result.errorCode === 'update_download_cancelled' ? 'available' : 'failure';
-      if (this.update.status === 'verified') {
-        this.packageId = result.data?.update?.packageId || this.packageId;
-        this.downloadBytes = result.data?.update?.bytes || 0;
+      const value = result.data?.update;
+      if (result.status === 'confirmed' && value && isVerified(value)
+          && value.packageId === this.packageId && value.version === this.update.version) {
+        this.update.status = 'verified';
+        this.downloadBytes = value.bytes!;
         this.update.progress = 100;
-      } else this.paused = true;
+      } else {
+        this.update.status = result.errorCode === 'update_download_cancelled' ? 'available' : 'failure';
+        this.paused = true;
+      }
     } catch { this.update.status = 'failure'; }
     finally { this.updateBusy = false; }
   }
@@ -336,24 +405,34 @@ class AppState {
     this.waitingFor = '';
   }
   waitOnce() {
-    if (!isNative || !this.packageId || this.update.status !== 'verified' || this.preferences.automaticUpdates) return;
+    if (!isNative || !this.packageId || this.update.status !== 'verified' || this.preferences.automaticUpdates || this.autoSave === 'saving') return;
     this.waitingFor = this.packageId;
     this.nextIdleCheck = 0;
     void this.automaticUpdateTick();
   }
   private canPoll() {
-    return this.loaded && this.snapshot.configured && !this.snapshot.migrationRequired
+    return this.loaded && this.autoSave !== 'saving' && this.snapshot.configured && !this.snapshot.migrationRequired
       && this.page !== 'setup' && !this.pending.length && !this.updateBusy;
+  }
+  async pollBackground() {
+    // A second timer tick must not start a refresh that invalidates an in-flight idle probe.
+    if (!isNative || this.polling) return;
+    await this.automaticUpdateTick();
+    if (this.loaded && !document.hidden && !this.pending.length && this.page !== 'setup'
+        && this.update.status !== 'installing') await this.refresh(true);
   }
   async automaticUpdateTick() {
     if (!isNative || this.polling || this.paused || !this.canPoll()) return;
     this.polling = true;
     try {
-      if ((this.preferences.checkUpdates || this.preferences.automaticUpdates)
+      // An optimistic switch value cannot authorize a download or installation.
+      const automatic = () => this.autoSave === 'idle' && this.preferences.automaticUpdates === true;
+      if ((this.preferences.checkUpdates || automatic())
           && this.update.status === 'unchecked' && Date.now() >= this.nextUpdateCheck) await this.checkAppUpdate();
-      if (this.preferences.automaticUpdates && this.update.status === 'available') await this.downloadAppUpdate();
-      const enabled = () => this.preferences.automaticUpdates || (!!this.waitingFor && this.waitingFor === this.packageId);
-      if (!enabled() || this.update.status !== 'verified' || !this.packageId || Date.now() < this.nextIdleCheck) return;
+      if (!this.canPoll() || this.paused) return;
+      if (automatic() && this.update.status === 'available') await this.downloadAppUpdate();
+      const enabled = () => automatic() || (!!this.waitingFor && this.waitingFor === this.packageId);
+      if (!this.canPoll() || !enabled() || this.update.status !== 'verified' || !this.packageId || Date.now() < this.nextIdleCheck) return;
       this.nextIdleCheck = Date.now() + 60000;
       const generation = this.generation;
       const result = await execute('get_update_guard');

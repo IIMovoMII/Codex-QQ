@@ -23,7 +23,7 @@
   let activeOverlay = $state('');
   let working = $state(false);
   let pageElement: HTMLElement;
-  const specialLayout = $derived(app.page === 'setup');
+  const specialLayout = $derived(app.page === 'setup' && app.loaded);
   const systemDark = new MediaQuery('(prefers-color-scheme: dark)');
   const reduceMotion = new MediaQuery('(prefers-reduced-motion: reduce)');
   const reduceGlass = new MediaQuery('(prefers-reduced-transparency: reduce), (forced-colors: active), (prefers-contrast: more)');
@@ -40,7 +40,8 @@
       'install-hooks': { title: '安装提醒钩子', body: '只合并 Codex QQ 助手自己的提醒钩子，并启用 hooks 功能。其他配置内容保持原样。', action: '确认安装', icon: 'shield', command: 'install_hooks' },
       'trust-hooks': { title: '在 Codex 中确认信任', body: '请在 Codex 界面核对当前助手的钩子命令。本机文件存在不代表已经信任。', action: '打开 Codex', icon: 'shield', command: 'open_codex' },
       'test-message': { title: '发送 QQ 测试消息', body: app.preview ? '仅模拟发送和确认步骤，不会联系真实机器人。' : '将向已配置的 QQ 通知会话发送一条消息。请先核对机器人和接收会话。', action: '发送测试消息', icon: 'send', command: 'send_test_message' },
-      rebind: { title: '更换 QQ 绑定', body: `当前授权身份：${app.snapshot.identity}。继续会进入身份核验；新绑定完成前保留现有身份。`, action: '进入绑定核验', icon: 'users' },
+      rebind: { title: '更换 QQ 绑定', body: `当前授权身份为 ${app.snapshot.identity}。验证期间暂停监听。确认后将更换私聊身份并关闭原群聊授权。`, action: '进入绑定核验', icon: 'users' },
+      'discard-rebind': { title: '放弃本次换绑？', body: '原机器人和已授权的 QQ 身份保持不变。本次进度将无法继续。', action: '放弃换绑', icon: 'users' },
       'repair-startup': { title: '修复本应用启动项', body: '先核验 Windows 系统视角的启动命令、启用状态和应用路径。不会修改其他程序的启动项。', action: '核验并修复', icon: 'power', command: 'repair_startup' },
       'wait-update': { title: '仅本次空闲时安装', body: '助手会定期复查，确认空闲后自动重启助手并安装 v' + app.update.version + '。退出助手或重新检查更新会取消等待，长期偏好不变。', action: '开始等待', icon: 'refresh' },
       'clean-update': { title: '清理旧更新文件', body: '只删除核对通过的旧程序备份和安装临时文件。最近回退副本、当前下载、QQ 绑定和通知记录都会保留。', action: '确认清理', icon: 'package' },
@@ -97,8 +98,9 @@
       if (kind === 'wait-update') app.waitOnce();
       else if (kind === 'clean-update') await app.loadStorage(true);
       else if (kind === 'rebind') {
-        if (app.preview || await app.run('begin_rebind')) navigate('setup');
+        if (await app.beginRebind()) navigate('setup');
       }
+      else if (kind === 'discard-rebind') await app.leaveSetup(true);
       else if (kind === 'reset-window') { await resetWindow(); app.notify(app.preview ? '预览没有原生窗口可重置。' : '窗口已恢复默认布局。'); }
 
       return;
@@ -162,9 +164,8 @@
     if (isNative) {
       void import('@tauri-apps/api/event').then(({ listen }) => listen('window-hidden', () => {
         window.dispatchEvent(new Event('app-window-hidden'));
-        if (app.page === 'setup') {
-          void app.run('cancel_pairing').then(() => app.navigate('overview'));
-        }
+        activeOverlay = '';
+        app.hideSetup();
       })).then(unlisten => { if (cancelled) unlisten(); else unlistenHidden = unlisten; });
       void import('@tauri-apps/api/event').then(({ listen }) =>
         listen('tray-refresh', () => { void app.refresh(); })
@@ -174,28 +175,28 @@
       }).catch(() => app.notify('无法接收托盘状态检查请求。', true));
     }
     if (!location.hash) app.navigate(app.preview && app.scenario === 'unconfigured' ? 'setup' : 'overview');
-    void app.initialize().then(() => {
-      if (app.snapshot.migrationRequired) app.navigate('recovery');
-      else if (isNative && app.loaded && (!app.snapshot.configured || app.setup.step < 8)) app.navigate('setup');
-      void app.automaticUpdateTick();
-    });
+    void app.initialize(true).then(() => app.automaticUpdateTick());
     const poll = setInterval(() => {
       if (activeOverlay || working) return;
-      void app.automaticUpdateTick().then(() => {
-        if (isNative && app.loaded && !document.hidden && !app.pending.length && app.page !== 'setup'
-            && app.update.status !== 'installing') void app.refresh(true);
-      });
+      void app.pollBackground();
     }, 15000);
     const openExternal = (event: MouseEvent) => {
       const anchor = (event.target as Element).closest('a[href]') as HTMLAnchorElement | null;
       if (isNative && anchor?.href.startsWith('https:')) { event.preventDefault(); void app.run('open_allowed_url', undefined, { url: anchor.href }); }
     };
+    const visible = () => {
+      if (!document.hidden && app.loaded && (app.page === 'overview' || app.page === 'notifications')) {
+        app.notificationRefresh++;
+      }
+    };
+    document.addEventListener('visibilitychange', visible);
     document.addEventListener('click', openExternal);
     return () => {
       cancelled = true;
       unlistenTray?.();
       unlistenHidden?.();
       clearInterval(poll);
+      document.removeEventListener('visibilitychange', visible);
       document.removeEventListener('click', openExternal);
       window.removeEventListener('hashchange', parseLocation);
     };
@@ -269,7 +270,7 @@
 
     <main class="main-scroll" id="main-content">
       <div bind:this={pageElement}>
-        {#if app.page === 'overview'}<Overview onconfirm={(kind) => activeOverlay = kind} onopen={navigate}/>
+        {#if app.page === 'overview' || (app.page === 'setup' && !app.loaded)}<Overview onconfirm={(kind) => activeOverlay = kind} onopen={navigate}/>
         {:else if app.page === 'qq'}<QQPage onconfirm={(kind) => activeOverlay = kind} onopen={navigate}/>
         {:else if app.page === 'codex'}<CodexPage onconfirm={(kind) => activeOverlay = kind}/>
         {:else if app.page === 'commands'}<CommandsPage/>
@@ -293,7 +294,7 @@
         {#if activeOverlay === 'install-hooks'}<div class="hook-confirm-lines"><span><Icon name="check" size={15}/>合并本程序的提醒钩子</span><span><Icon name="check" size={15}/>仅启用 Codex hooks 功能</span><span><Icon name="info" size={15}/>保留其他 Codex 配置</span></div>{/if}
         {#if activeOverlay === 'apply-update'}<div class="note-banner"><Icon name="info" size={17}/><span>{app.preview ? '浏览器设计预览不会下载或替换文件。' : '安装前会再次检查。若暂时无法安装，你可以选择空闲时再安装。'}</span></div>{/if}
       </div>
-      {#snippet footer()}<Button variant="secondary" disabled={working} onclick={closeOverlay}>取消</Button><Button variant={activeOverlay === 'stop' || activeOverlay === 'exit' ? 'danger' : 'primary'} loading={working} onclick={() => void act()}>{confirmation.action}</Button>{/snippet}
+      {#snippet footer()}<Button variant="secondary" disabled={working} onclick={closeOverlay}>取消</Button><Button variant={activeOverlay === 'stop' || activeOverlay === 'exit' || activeOverlay === 'discard-rebind' ? 'danger' : 'primary'} loading={working} onclick={() => void act()}>{confirmation.action}</Button>{/snippet}
     </Overlay>
   {/if}
 

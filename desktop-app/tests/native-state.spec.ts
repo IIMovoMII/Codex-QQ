@@ -1,5 +1,45 @@
 import { expect, test } from '@playwright/test';
 
+test('held notifications explain the original binding and legacy records separately', async ({ page }) => {
+  await page.addInitScript(() => {
+    const snapshot = { revision: 1, observedAt: new Date().toISOString(), runtime: 'ready', codex: 'ready',
+      qq: 'ready', configured: true, hooks: 'ready', startup: false, receivedByUser: false };
+    const record = { event: 'complete', time: '10:20', ageDays: 0, title: '任务完成', state: 'unknown' };
+    let firstBatch = true;
+    const deliveries = [
+      { ...record, id: 'first', target: '原绑定待核对', holdReason: 'original_binding' },
+      { ...record, id: 'older', target: '缺少绑定信息', holdReason: 'missing_binding' },
+      { ...record, id: 'uncertain', target: '发送结果待核对' },
+    ];
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async (command: string, args: { request?: { command?: string; requestId?: string } }) => {
+        if (command === 'app_snapshot') return { snapshot, preferences: { version: 1, theme: 'light' } };
+        if (command.startsWith('plugin:event|')) return 1;
+        if (args?.request?.command === 'list_notifications' && firstBatch) {
+          firstBatch = false;
+          return { status: 'confirmed', operationId: args.request.requestId, preview: false,
+            data: { loading: true, deliveries: deliveries.slice(0, 1) } };
+        }
+        const data = args?.request?.command === 'list_notifications'
+          ? { deliveries, total: deliveries.length } : { setup: { phase: 'configured', ready: true } };
+        return { status: 'confirmed', operationId: args?.request?.requestId, preview: false, data };
+      },
+    };
+  });
+  await page.goto('/#/notifications/review');
+  const rows = page.locator('.delivery-table tbody tr');
+  await expect(rows).toHaveCount(3);
+  await rows.filter({ hasText: '发送结果待核对' }).click();
+  await expect(page.locator('.detail-note')).toContainText('不会自动重发');
+  await page.keyboard.press('Escape');
+  await rows.filter({ hasText: '原绑定待核对' }).click();
+  await expect(page.locator('.detail-note')).toContainText('原绑定与当前接收人一致');
+  await page.keyboard.press('Escape');
+  await rows.filter({ hasText: '缺少绑定信息' }).click();
+  await expect(page.locator('.detail-note')).toContainText('不会自动发送');
+});
+
 test('native state failure cannot display preview identity or success', async ({ page }) => {
   await page.addInitScript(() => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
@@ -17,6 +57,41 @@ test('native state failure cannot display preview identity or success', async ({
   await expect(page.getByText('demo_openid_A7C9')).toHaveCount(0);
   await page.goto('/?scenario=ready#/gallery');
   await expect(page.getByRole('heading', { name: '组件展厅' })).toHaveCount(0);
+});
+
+test('overview opens older review results and page changes keep the selected scope', async ({ page }) => {
+  await page.addInitScript(() => {
+    const snapshot = { configured: true, runtime: 'ready', qq: 'ready', codex: 'ready', hooks: 'ready', observedAt: new Date().toISOString() };
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async (endpoint: string, { request }: { request?: { command: string; requestId: string; params: Record<string, string | number> } } = {}) => {
+        if (endpoint === 'app_snapshot') return { snapshot, preferences: { checkUpdates: false } };
+        if (!request) return 1;
+        const reply = (data: object) => ({ status: 'confirmed', preview: false, operationId: request.requestId, data });
+        if (request.command !== 'list_notifications') return reply({ setup: { phase: 'configured', step: 8 } });
+        const { category, days, offset, limit } = request.params;
+        const review = category === 'review';
+        const sent = days === 7 ? 201 : 0;
+        const total = (review ? 0 : sent) + 9;
+        const deliveries = Array.from({length: Math.min(+limit, total - +offset)}, (_, i) => ({
+          id: String(+offset + i), time: '10:00', event: 'complete', ageDays: 0, title: '记录 ' + (+offset + i + 1),
+          target: '通知会话', state: review ? 'failed' : 'sent',
+        }));
+        return reply({ deliveries, total, available: 210, counts: { all: sent + 9, sent, review: 9, pending: 0, terminated: 0 } });
+      }
+    };
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: '待核对 9 条' }).click();
+  const rows = page.locator('.delivery-table tbody tr');
+  await expect(rows).toHaveCount(8);
+  await expect(rows.first()).toContainText('发送失败');
+  await page.getByRole('button', {name: '下一页'}).click();
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText('记录 9');
+  await page.getByLabel('时间范围').selectOption('1');
+  await expect(rows).toHaveCount(8);
+  await expect(page.getByRole('group', { name: '通知筛选' }).getByRole('button', { name: /已送出/ })).toHaveText(/已送出\s*0/);
 });
 
 test('unknown hook trust is informationally silent when its local config is ready', async ({ page }) => {
@@ -183,19 +258,21 @@ for (const mode of ['definite failure', 'uncertain result', 'wait for idle'] as 
           if (command === 'app_update' && request?.command === 'check_update') {
             globals.__updateChecks = Number(globals.__updateChecks) + 1;
             if (mode === 'wait for idle') return { status: 'confirmed', preview: false, operationId: request.requestId,
-              data: { update: { status: 'available', version: '2.0.0' } } };
+              data: { update: { status: 'available', version: '2.0.0', packageId: 'pkg' } } };
             const known = mode === 'definite failure';
             return { status: known ? 'confirmed' : 'unknown', preview: false, operationId: request.requestId,
               ...(known ? { errorCode: 'update_feed_unavailable', data: { update: { status: 'failure' } } } : {}) };
           }
           if (command === 'app_update' && request?.command === 'download_update') {
             globals.__downloads = Number(globals.__downloads) + 1;
-            return { status: 'confirmed', preview: false, operationId: request.requestId };
+            return { status: 'confirmed', preview: false, operationId: request.requestId,
+              data: { update: { status: 'verified', version: '2.0.0', packageId: 'pkg', bytes: 1024 } } };
           }
           if (command === 'app_update' && request?.command === 'apply_update') {
             globals.__installs = Number(globals.__installs) + 1;
             return { preview: false, operationId: request.requestId, ...(globals.__installs === 1
-              ? { status: 'unknown', errorCode: 'update_wait_for_idle' } : { status: 'confirmed' }) };
+              ? { status: 'confirmed', data: { update: { status: 'waiting', guard: { allowed: false, reason: 'task_active', count: 1 } } } }
+              : { status: 'confirmed', data: { update: { status: 'installing' } } }) };
           }
           throw new Error('unavailable');
         },

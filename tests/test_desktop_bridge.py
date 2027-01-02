@@ -9,7 +9,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src/codex_desktop_weixin"
@@ -26,6 +26,8 @@ from resident_app import startup_command
 
 
 class FakeApp:
+    stopping = False
+    gateway_stopped = True
     starts = 0
     stops = 0
 
@@ -42,6 +44,190 @@ class FakeApp:
 
 
 class ProtocolOutputTests(unittest.TestCase):
+    def test_unconfirmed_gateway_stop_keeps_configuration_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bridge = DesktopBridge(base / 'home', base / 'data', base / 'test.exe')
+            owner = Mock(stopping=False, gateway_stopped=False)
+            owner.stop.return_value = True
+            bridge.app = owner
+            with patch.object(bridge.configuration, 'begin') as begin:
+                result = bridge.handle(dict(requestId='rebind', version=1, command='begin_rebind', params={}))
+                begin.assert_not_called()
+            self.assertEqual(result['errorCode'], 'runtime_stop_not_confirmed')
+            with (patch('desktop_bridge.request_stop', return_value={'cc_connect_stopped': False}),
+                  self.assertRaisesRegex(Exception, 'runtime_stop_not_confirmed')):
+                bridge._stop_runtime()
+
+    def test_closed_owner_cannot_authorize_switch_over_new_instance(self):
+        from runtime_io import acquire_file_lock
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            data = base / 'data'
+            bridge = DesktopBridge(base / 'home', data, base / 'test.exe')
+            bridge.app = Mock(stopping=False, gateway_stopped=True)
+            bridge.app.stop.return_value = True
+            lock = acquire_file_lock(data / 'state/app.lock')
+            try:
+                with self.assertRaisesRegex(Exception, 'runtime_stop_not_confirmed'):
+                    bridge._stop_runtime()
+            finally:
+                os.close(lock[0])
+
+    def test_shutdown_ack_and_eof_share_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bridge = DesktopBridge(base / 'home', base / 'data', base / 'test.exe')
+            source = io.BytesIO(b'{"version":1,"requestId":"bye","command":"shutdown","params":{}}\n')
+            output = io.BytesIO()
+            with (patch.object(bridge.configuration, 'close') as config,
+                  patch.object(bridge.setup, 'close') as setup):
+                self.assertEqual(serve(bridge, stdin=source, stdout=output), 0)
+                config.assert_called_once_with()
+                setup.assert_called_once_with()
+            self.assertTrue(json.loads(output.getvalue())['data']['stopped'])
+
+    def test_broken_host_pipe_always_closes_runtime_once(self):
+
+        bridge = Mock()
+        bridge.handle.return_value = {"status": "confirmed"}
+        sink = Mock()
+        sink.write.side_effect = BrokenPipeError('host closed')
+        with self.assertRaises(BrokenPipeError):
+            serve(bridge, stdin=io.BytesIO(b'{"command":"get_snapshot"}\n'), stdout=sink)
+        bridge.close.assert_called_once_with()
+
+    def test_close_still_releases_monitor_when_setup_cleanup_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bridge = DesktopBridge(base / 'codex', base / 'data', base / 'test.exe')
+            with (patch.object(bridge.configuration, 'close', side_effect=OSError('interrupted')),
+                  patch.object(bridge.setup, 'close') as finish,
+                  patch.object(bridge, '_stop_owned_runtime') as release):
+                with self.assertRaises(OSError):
+                    bridge.close()
+                finish.assert_called_once_with()
+                release.assert_called_once_with(closing=True)
+
+    def test_unexpected_worker_exit_releases_runtime_while_host_stays_open(self):
+        import queue
+        from launcher import read_monitor_pid
+        from resident_app import ResidentApplication
+
+        fail = threading.Event()
+        stopped = threading.Event()
+
+        class BrokenMonitor:
+            def __init__(self, config):
+                self.events = queue.Queue()
+
+            def run(self, on_started):
+                on_started()
+                fail.wait(5)
+                raise RuntimeError('simulated monitor failure')
+
+        def stop_gateway(*args, **kwargs):
+            stopped.set()
+            return {'cc_connect_stopped': True}
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch('resident_app.DesktopMonitor', BrokenMonitor),
+              patch('resident_app.persist_native_endpoint'),
+              patch('resident_app.read_cc_connect_pid', return_value=None),
+              patch('resident_app.stop_cc_connect_service', side_effect=stop_gateway) as stop):
+            base = Path(tmp)
+            data = base / 'data'
+            bridge = DesktopBridge(base / 'home', data, base / 'test.exe')
+            bridge._start_runtime()
+            old = bridge.app
+            try:
+                fail.set()
+                self.assertTrue(old.ended.wait(3))
+                self.assertTrue(stopped.wait(2))
+                self.assertIsNone(read_monitor_pid(data))
+                self.assertEqual(old.error_type, 'RuntimeError')
+                self.assertTrue(old.stop())
+                self.assertFalse(json.loads((data / 'state/app.json').read_text('utf-8'))['ready'])
+                stop.assert_called_once()
+                fail.clear()
+                contender = ResidentApplication(base / 'home', data)
+                try:
+                    self.assertTrue(contender.start())
+                    bridge._stop_owned_runtime()
+                    self.assertEqual(read_monitor_pid(data, require_ready=True), os.getpid())
+                finally:
+                    fail.set()
+                    contender.stop()
+            finally:
+                fail.set()
+                bridge._stop_owned_runtime()
+
+    def test_slow_stop_keeps_ownership_until_worker_exits(self):
+        from launcher import read_monitor_pid
+        from resident_app import ResidentApplication
+        import queue
+
+        release = threading.Event()
+        class SlowMonitor:
+            def __init__(self, config):
+                self.events = queue.Queue()
+                self.exit_requested = False
+
+            def run(self, on_started):
+                on_started()
+                release.wait(10)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch('resident_app.DesktopMonitor', SlowMonitor),
+              patch('resident_app.persist_native_endpoint'),
+              patch('resident_app.read_cc_connect_pid', return_value=None),
+              patch('resident_app.stop_cc_connect_service', return_value={'cc_connect_stopped': True}) as stop):
+            base = Path(tmp)
+            data = base / 'data'
+            bridge = DesktopBridge(base / 'home', data, base / 'test.exe')
+            bridge._start_runtime()
+            old = bridge.app
+            join = old.worker.join
+            try:
+                with patch.object(old.worker, 'join', side_effect=lambda timeout=None: join(
+                        0 if timeout is not None else None)):
+                    with self.assertRaisesRegex(Exception, 'runtime_stop_not_confirmed'):
+                        bridge._stop_runtime()
+                    self.assertIs(bridge.app, old)
+                    self.assertTrue(old.worker.is_alive())
+                    self.assertIsNone(read_monitor_pid(data, require_ready=True))
+                    self.assertEqual(read_monitor_pid(data), os.getpid())
+                    guard = bridge.handle(dict(requestId='guard', version=1, command='get_update_guard', params={}))
+                    self.assertEqual(guard['data']['guard'], {'allowed': False, 'reason': 'runtime_stopping'})
+                    contender = ResidentApplication(base / 'home', data)
+                    try:
+                        self.assertFalse(contender.start())
+                    finally:
+                        contender.stop()
+                    with self.assertRaisesRegex(Exception, 'runtime_stop_not_confirmed'):
+                        bridge._start_runtime()
+                    with patch.object(bridge.configuration, 'begin') as begin:
+                        result = bridge.handle(dict(requestId='switch', version=1, command='begin_rebind', params={}))
+                        self.assertEqual(result['errorCode'], 'runtime_stop_not_confirmed')
+                        begin.assert_not_called()
+                    stop.assert_not_called()
+            finally:
+                release.set()
+                join(3)
+                bridge._stop_owned_runtime()
+            self.assertFalse(old.worker.is_alive())
+            stop.assert_called_once()
+            self.assertIsNone(read_monitor_pid(data))
+            release.clear()
+            try:
+                bridge._start_runtime()
+                self.assertIsNot(bridge.app, old)
+                self.assertTrue(old.stop())
+                self.assertEqual(read_monitor_pid(data, require_ready=True), os.getpid())
+            finally:
+                release.set()
+                bridge._stop_owned_runtime()
+
     def test_resident_worker_event_cannot_poison_next_native_reply(self):
         class NoisyBridge:
             def handle(self, request):
@@ -146,12 +332,198 @@ class DesktopBridgeTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def test_expired_unknown_receipts_keep_deduplication_without_using_active_capacity(self):
+        from ui_operations import OperationConflict
+        journal = self.bridge.operations
+        fingerprint = journal.fingerprint('open_codex', {})
+        with journal._connect() as db:
+            db.executemany('INSERT INTO operations VALUES (?,?,?,?)', (
+                (str(i), fingerprint, 0, json.dumps({'status': 'unknown', 'errorCode': 'unconfirmed'}))
+                for i in range(4096)))
+        self.assertIsNone(journal.begin('next', 'patch_preferences', {'theme': 'dark'}))
+        self.assertEqual(journal.begin('4', 'open_codex', {})['errorCode'], 'unconfirmed')
+        self.assertEqual(journal.get('4')['status'], 'unknown')
+        with self.assertRaisesRegex(OperationConflict, 'operation_id_reused'):
+            journal.begin('4', 'patch_preferences', {})
+        self.assertFalse(journal.has_unresolved())
+        with journal._connect() as db:
+            db.execute('UPDATE operations SET response=NULL')
+        self.assertTrue(journal.has_unresolved())
+        with self.assertRaisesRegex(OperationConflict, 'operation_journal_full'):
+            journal.begin('another', 'open_codex', {})
+
+    def test_recent_unknown_results_remain_queryable_without_filling_the_journal(self):
+        from ui_operations import OperationConflict
+        journal = self.bridge.operations
+        fingerprint = journal.fingerprint('send_test_message', {})
+        with journal._connect() as db:
+            db.executemany('INSERT INTO operations VALUES (?,?,?,?)', (
+                (str(i), fingerprint, 9999999999, json.dumps({'status': 'unknown', 'errorCode': 'uncertain'}))
+                for i in range(4096)))
+        self.assertIsNone(journal.begin('save', 'patch_preferences', {'theme': 'dark'}))
+        self.assertEqual(journal.begin('1', 'send_test_message', {})['errorCode'], 'uncertain')
+        with self.assertRaisesRegex(OperationConflict, 'operation_id_reused'):
+            journal.begin('1', 'patch_preferences', {})
+
+    def test_legacy_lookup_does_not_require_live_qq_settings(self):
+        self._legacy_reservation('old-external', 'open_allowed_url', {'url': 'https://q.qq.com/'})
+        self._legacy_reservation('foreign', 'open_allowed_url', {'url': 'https://example.org/'})
+        with patch.object(self.bridge, '_settings', side_effect=ValueError('unavailable')):
+            self.assertEqual(self._recover_host()['status'], 'confirmed')
+        with self.bridge.operations._connect() as db:
+            self.assertEqual(list(db.execute('SELECT id FROM operations WHERE response IS NULL')), [('foreign',)])
+
+    def test_open_folder_interruption_never_prevents_install_or_replays(self):
+        params = {'folder': 'logs'}
+        journal = self.bridge.operations
+        journal.begin('folder', 'open_known_folder', params)
+        self.assertFalse(journal.has_unresolved())
+        self.assertEqual(journal.begin('folder', 'open_known_folder', params)['status'], 'unknown')
+        self._legacy_reservation('old-folder', 'open_known_folder', params)
+        self._legacy_reservation('old-export', 'export_diagnostics', {})
+        self._legacy_reservation('real-binding', 'complete_binding', {})
+        self.assertEqual(self._recover_host()['status'], 'confirmed')
+        with journal._connect() as db:
+            rows = list(db.execute('SELECT id FROM operations WHERE response IS NULL'))
+        self.assertEqual(rows, [('real-binding',)])
+        self.assertEqual(journal.get('old-export')['status'], 'unknown')
+        self.assertEqual(journal.get('old-folder')['status'], 'unknown')
+
+    def test_interrupted_preferences_leave_receipt_but_do_not_freeze_updates(self):
+        request = dict(version=1, requestId='theme', command='patch_preferences',
+                       params={'theme': 'dark'})
+        with patch.object(self.bridge.operations, 'finish', side_effect=OSError):
+            self.assertEqual(self.bridge.handle(request)['status'], 'unknown')
+        base = Path(self.temp.name)
+        reopened = DesktopBridge(base / 'codex', base / 'data', base / 'launcher.exe')
+        self.assertEqual(reopened.preferences()['theme'], 'dark')
+        revision = reopened.preferences()['revision']
+        self.assertEqual(reopened.handle(request)['status'], 'unknown')
+        self.assertEqual(reopened.preferences()['revision'], revision)
+        with patch('process_watch.get_codex_desktop_process_status',
+                   return_value=SimpleNamespace(desktop_alive=False)):
+            def check(ident):
+                return reopened.handle(dict(version=1, requestId=ident,
+                                            command='get_update_guard'))['data']['guard']
+            self.assertTrue(check('before')['allowed'])
+            self._legacy_reservation('install', 'begin_update', {})
+            self.assertEqual(check('after')['reason'], 'operation_pending')
+
+    def _legacy_reservation(self, ident, command, params):
+        journal = self.bridge.operations
+        with journal._connect() as db:
+            db.execute('INSERT INTO operations VALUES (?,?,?,NULL)',
+                       (ident, journal.fingerprint(command, params), 0))
+
+    def _recover_host(self, ident='new-host'):
+        with (patch.object(self.bridge, '_startup_status', return_value={'verified': False}),
+              patch.object(self.bridge.login_evidence, 'observe_launch')):
+            return self.bridge.handle(dict(version=1, command='host_ready', requestId=ident))
+
+    def test_legacy_preference_and_ready_receipts_survive_recovery_without_replay(self):
+        self.bridge.preference_path.parent.mkdir(exist_ok=True)
+        original = b'{"version":1,"theme":"dark","revision":8}'
+        self.bridge.preference_path.write_bytes(original)
+        saved = {'theme': 'dark', 'expectedRevision': 7}
+        self._legacy_reservation('theme-old', 'patch_preferences', saved)
+        self._legacy_reservation('boot-old', 'host_ready', {})
+        journal = self.bridge.operations
+        self.assertTrue(journal.has_unresolved())
+        self.assertEqual(self._recover_host()['status'], 'confirmed')
+        self.assertFalse(journal.has_unresolved())
+        for operation in ('boot-old', 'theme-old'):
+            self.assertEqual(journal.get(operation)['status'], 'unknown')
+        reply = self.bridge.handle(dict(version=1, command='patch_preferences',
+                                        requestId='theme-old', params=saved))
+        self.assertEqual(reply['errorCode'], 'operation_interrupted_check_result')
+        self.assertEqual(self.bridge.preference_path.read_bytes(), original)
+        with journal._connect() as db:
+            # An older application must still be able to write its four columns.
+            db.execute('INSERT INTO operations VALUES (?,?,?,NULL)', ('other', 'unknown', 0))
+        self.assertTrue(journal.has_unresolved())
+
+    def test_recovery_preserves_install_binding_and_unproven_preferences(self):
+        self.bridge.preference_path.parent.mkdir(exist_ok=True)
+        self.bridge.preference_path.write_text('{"version":1,"theme":"dark","revision":8}', 'utf8')
+        pending = {
+            'install': ('begin_update', {}),
+            'binding': ('begin_rebind', {}),
+            'unknown': ('unknown', {}),
+            'wrong-value': ('patch_preferences', {'theme': 'light', 'expectedRevision': 7}),
+            'old-revision': ('patch_preferences', {'theme': 'dark', 'expectedRevision': 1}),
+            'missing-field': ('patch_preferences', {'motion': True, 'expectedRevision': 7}),
+            'no-revision': ('patch_preferences', {'theme': 'dark'}),
+        }
+        for ident, (command, params) in pending.items():
+            self._legacy_reservation(ident, command, params)
+        self.bridge.operations.begin('tracked', 'begin_rebind', {}, setup=True)
+        self._legacy_reservation('matched', 'patch_preferences', {'theme': 'dark', 'expectedRevision': 7})
+        self.assertEqual(self._recover_host()['status'], 'confirmed')
+        self.assertTrue(self.bridge.operations.has_unresolved())
+        with self.bridge.operations._connect() as db:
+            remaining = {row[0] for row in db.execute('SELECT id FROM operations WHERE response IS NULL')}
+        self.assertEqual(remaining, set(pending))
+        self.assertEqual(self.bridge.operations.begin('tracked', 'begin_rebind', {})['status'], 'unknown')
+
+    def test_failed_recovery_leaves_all_reservations_intact(self):
+        self._legacy_reservation('boot-old', 'host_ready', {})
+        with patch.object(self.bridge.configuration.transaction, 'recover', side_effect=OSError):
+            self.assertEqual(self._recover_host()['status'], 'unknown')
+        self.assertTrue(self.bridge.operations.has_unresolved())
+
+    def test_corrupt_preferences_never_enable_install_or_get_overwritten(self):
+        self.bridge.preference_path.parent.mkdir(exist_ok=True)
+        for i, raw in enumerate((b'{', b'{"version":2,"theme":"dark"}',
+                                 b'{"version":1,"automaticUpdates":"false","revision":1}',
+                                 b'{"version":1,"theme":"dark","revision":true}')):
+            with self.subTest(i=i):
+                self.bridge.preference_path.write_bytes(raw)
+                self.assertIs(self.bridge.preferences()['automaticUpdates'], False)
+                response = self.bridge.handle(dict(version=1, requestId='save-' + str(i),
+                    command='patch_preferences', params={'motion': False}))
+                self.assertEqual(response['errorCode'], 'preferences_unreadable')
+                self.assertEqual(self.bridge.preference_path.read_bytes(), raw)
+
+    def test_operation_lookup_rechecks_durable_state_even_for_the_same_request_id(self):
+        query = dict(version=1, requestId='read-state', command='get_operation',
+                     params={'operationId': 'update'})
+        self.bridge.operations.begin('update', 'begin_update', {})
+        self.assertEqual(self.bridge.handle(query)['data']['operation']['status'], 'unknown')
+        self.bridge.operations.finish('update', {'status': 'confirmed', 'operationId': 'update'})
+        self.assertEqual(self.bridge.handle(query)['data']['operation']['status'], 'confirmed')
+
+    def test_invalid_preference_types_are_rejected_before_writing(self):
+        for index, (params, expected) in enumerate((
+                ({'theme': [], 'expectedRevision': 0}, 'preferences_value_invalid'),
+                ({'motion': 1}, 'preferences_value_invalid'),
+                ({'theme': 'dark', 'expectedRevision': False}, 'preferences_revision_conflict'))):
+            result = self.bridge.handle(dict(version=1, command='patch_preferences',
+                requestId='invalid-' + str(index), params=params))
+            self.assertEqual(result.get('errorCode'), expected)
+            self.assertFalse(self.bridge.preference_path.exists())
+
+    def test_startup_handshake_is_local_to_each_service_instance(self):
+        base = Path(self.temp.name)
+        request = dict(version=1, command='host_ready', requestId='host-132-1')
+        for _ in range(2):
+            instance = DesktopBridge(base / 'codex', base / 'data', base / 'launcher.exe')
+            instance.packaged = True
+            with (patch.object(instance, '_startup_status', return_value={'verified': False}),
+                  patch.object(instance.login_evidence, 'observe_launch'),
+                  patch.object(instance.configuration.transaction, 'recover') as recover):
+                result = instance.handle(request)
+                self.assertEqual(result['status'], 'confirmed')
+                self.assertTrue(result['data']['ready'])
+                self.assertEqual(instance.handle(request), result)
+                recover.assert_called_once()
+                self.assertTrue(instance._auto_start)
+
     def test_setup_returns_fresh_qq_status_after_waiting_for_formal_gateway(self):
         data = self.bridge.data_dir
         data.mkdir(exist_ok=True)
         config = data / 'cc-connect.toml'
         config.write_text('[[projects]]\nname="example"\n[[projects.platforms]]\n'
-                          'type="qqbot"\n[projects.platforms.options]\nallow_from="owner_example"\n')
+                          'type="qqbot"\n[projects.platforms.options]\napp_id="12345678"\nallow_from="owner_example"\n')
         (data / 'settings.json').write_text(json.dumps({
             'mode': 'cc-connect', 'project': 'example', 'config_path': str(config),
             'session': 'qqbot:owner_example', 'data_dir': str(data / 'qq'), 'executable': 'gateway.exe',

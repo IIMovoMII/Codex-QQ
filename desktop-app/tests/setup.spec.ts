@@ -4,6 +4,7 @@ import { expect, test, type Page } from '@playwright/test';
 async function firstLaunch(page: Page, failure: 'save' | 'disconnect' | 'waiting' | 'runtime' | 'none' = 'none') {
   await page.addInitScript(failure => {
     let step = 0;
+    let rebind = false;
     let attempts = 0;
     const snapshot = {
       revision: 1, observedAt: new Date().toISOString(), configured: false,
@@ -11,7 +12,7 @@ async function firstLaunch(page: Page, failure: 'save' | 'disconnect' | 'waiting
       appId: '', sandbox: false, identity: '', hooks: 'missing', startup: false,
       startupVerified: false, testSubmitted: false, receivedByUser: false,
     };
-    const setup = () => ({ step, ready: step === 4, phase: step < 3 ? 'new' : step < 5 ? 'pairing' : 'configured' });
+    const setup = () => ({ step, rebind, ready: step === 4, phase: step < 3 ? 'new' : step < 5 ? 'pairing' : 'configured' });
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
       transformCallback: () => 1,
       invoke: async (endpoint: string, args: { request?: { requestId: string; command: string; params: Record<string, unknown> } }) => {
@@ -26,6 +27,8 @@ async function firstLaunch(page: Page, failure: 'save' | 'disconnect' | 'waiting
             if (failure === 'waiting' && step === 4) step = 3;
             return reply({ setup: setup() });
           case 'list_notifications': return reply({ deliveries: [], total: 0 });
+          case 'begin_rebind': rebind = true; step = 4; break;
+          case 'cancel_pairing': rebind = false; step = 8; break;
           case 'prepare_files': step = 1; break;
           case 'robot_ready':
           case 'edit_pairing': step = 2; break;
@@ -40,7 +43,7 @@ async function firstLaunch(page: Page, failure: 'save' | 'disconnect' | 'waiting
             step = 5;
             Object.assign(snapshot, { configured: true, appId: '12345678', identity: '•••• wner', qq: 'offline' });
             break;
-          case 'cancel_pairing': if (step === 4) step = 3; break;
+          case 'pause_pairing': if (step === 4) step = 3; break;
           case 'start_runtime':
             Object.assign(snapshot, { runtime: 'ready', qqApi: 'ready' });
             return reply({ snapshot: { ...snapshot } });
@@ -152,4 +155,31 @@ test('first use resumes after binding, skips unavailable hooks and verifies the 
   await button('进入概览').click();
   await expect(page.getByRole('heading', { name: '概览', exact: true })).toBeVisible();
   await expect(button('继续配置')).toHaveCount(0);
+});
+
+test('postponing a new identity keeps the listener profile and requires fresh consent', async ({ page }) => {
+  await firstLaunch(page);
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  await page.getByLabel('机器人返回的 OpenID').fill('example_owner');
+  await page.getByRole('checkbox').check();
+  await button('确认绑定').click();
+  const leave = () => page.locator('.setup-footer').getByText('稍后继续').click();
+  await leave();
+  await button('连接与授权').click();
+  await button('更换绑定…').click();
+  await button('进入绑定核验').click();
+  await page.getByLabel('机器人返回的 OpenID').fill('other_owner');
+  await page.getByRole('checkbox').check();
+  await leave();
+  await button('继续换绑').click();
+  await button('重新连接').click();
+  await expect(page.getByLabel('机器人返回的 OpenID')).toHaveValue('');
+  await expect(page.getByRole('checkbox')).not.toBeChecked();
+  await button('返回修改凭据').click();
+  await expect(button('上一步')).toHaveCount(0);
+  await button('放弃换绑…').click();
+  await button('放弃换绑').click();
+  await button('连接与授权').click();
+  await expect(page.getByText('12345678', { exact: true })).toBeVisible();
+  await expect(button('更换绑定…')).toBeVisible();
 });

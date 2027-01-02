@@ -21,14 +21,19 @@
     switch (guard.reason) {
       case 'task_active': return '有 ' + count + ' 个任务正在运行' + projects + '。' + (guard.uncertain ? '另有 ' + guard.uncertain + ' 个对话状态待确认。' : '');
       case 'task_queued': return 'Codex 还有 ' + count + ' 条排队消息，请等队列处理完毕。';
+      case 'delivery_unknown': return '无法读取待发通知，请检查助手数据目录的访问权限后再试。';
       case 'delivery_pending': return '还有 ' + count + ' 条通知待发送，请检查 QQ 连接。';
       case 'configuration_pending': return '配置或绑定尚未完成，请先完成设置或恢复。';
-      case 'operation_pending': return '上次操作的结果尚未确认，请先核对助手状态。';
+      case 'runtime_busy': return '另一个助手实例或 QQ 网关尚未退出，请核对运行状态后再试。';
+      case 'runtime_stopping': return '助手正在停止监听，请等监听结束后再试。';
+      case 'update_pending': return '上次安装结果尚未确认。请核对助手版本和安装器状态，安装器退出后重新打开助手。';
+      case 'operation_pending': return '上次操作的结果尚未确认。请核对配置和绑定，退出并重新打开助手。';
       case 'task_limit': return '待核对的对话超过 200 个。请等任务和队列处理完毕，正常退出 Codex Desktop 后再试。';
       case 'task_timeout': return '检查任务超时，请稍后重试。';
       default: return '暂时无法确认 Codex 是否空闲，请检查连接后再试。';
     }
   });
+  const needsReview = $derived(['update_pending', 'operation_pending'].includes(app.blocker?.reason ?? ''));
   const lastCheck = $derived(app.update.lastCheck);
   const requestId = $derived(app.update.operationId);
   const currentVersion = packageInfo.version;
@@ -78,14 +83,15 @@
 
   {#if status === 'available' || status === 'downloading' || status === 'verified' || status === 'installing' || status === 'failure'}
     <section class="page-section update-panel surface">
-      <div class="spread"><div><h2>{status === 'failure' ? (knownCheckFailure ? '检查更新失败' : '更新没有完成') : 'Codex QQ 助手 v' + version}</h2><p class="muted small" style="margin-top:5px">{status === 'failure' ? (knownCheckFailure ? failureMessage : '请核对网络与诊断，当前安装保持原状。') : status === 'verified' ? '安装只会重启助手，保留绑定和设置。' : '完整变更见下方发布说明。'}</p></div><Pill tone={status === 'failure' ? 'danger' : status === 'verified' ? 'success' : 'info'}>{status === 'verified' ? '签名与文件已校验' : status === 'failure' ? (knownCheckFailure ? '未开始安装' : '结果未确认') : '应用更新'}</Pill></div>
+      <div class="spread"><div><h2>{status === 'failure' ? (knownCheckFailure ? '检查更新失败' : '更新没有完成') : 'Codex QQ 助手 v' + version}</h2><p class="muted small" style="margin-top:5px">{status === 'failure' ? (knownCheckFailure ? failureMessage : '请核对助手版本和监听状态，再查看诊断。') : status === 'verified' ? '安装只会重启助手，保留绑定和设置。' : '完整变更见下方发布说明。'}</p></div><Pill tone={status === 'failure' ? 'danger' : status === 'verified' ? 'success' : 'info'}>{status === 'verified' ? '签名与文件已校验' : status === 'failure' ? (knownCheckFailure ? '未开始安装' : '结果未确认') : '应用更新'}</Pill></div>
       {#if status === 'downloading'}<div class="download-state"><div class="spread"><span>下载应用更新</span><span class="muted">{progress}%</span></div><div class="progress-track" role="progressbar" aria-label="下载应用更新" aria-valuenow={progress}><div class="progress-fill" style="width:{progress}%"></div></div></div>{/if}
       {#if status === 'verified'}
         <div class="note-banner" role="status"><Icon name="info" size={17}/>
           <div>
             {#if reason}<strong>暂未开始安装</strong>　{reason}{/if}
-            {#if app.waitingFor}<p>正在等待空闲，约每分钟复查一次。仅本次生效，退出助手或重新检查更新会取消等待。</p>
-            {:else if app.preferences.automaticUpdates}<p>已开启自动更新，助手将在确认空闲后重启安装。</p>
+            {#if needsReview}<p>已保留验签包。清理旧文件无法解除等待。</p>
+            {:else if app.waitingFor}<p>正在等待空闲，约每分钟复查一次。仅本次生效，退出助手或重新检查更新会取消等待。</p>
+            {:else if app.preferences.automaticUpdates && app.autoSave === 'idle'}<p>已开启自动更新，助手将在确认空闲后重启安装。</p>
             {:else if reason}<p>已保留验签包。可直接重试，或选择空闲时安装。</p>
             {:else}{app.preview ? '设计预览不安装更新。' : '安装前会核对任务、排队消息、通知和配置。状态不明时暂停安装。'}{/if}
           </div>
@@ -96,7 +102,7 @@
         {#if status === 'available'}<Button variant="primary" icon="download" onclick={() => void download()}>下载更新</Button>
         {:else if status === 'verified'}
           {#if app.waitingFor}<Button variant="secondary" onclick={() => app.cancelWait()}>取消等待</Button>
-          {:else if !app.preferences.automaticUpdates && app.packageId}<Button variant="secondary" icon="refresh" onclick={() => onconfirm('wait-update')}>仅本次空闲时安装…</Button>{/if}
+          {:else if !app.preferences.automaticUpdates && app.autoSave !== 'saving' && app.packageId}<Button variant="secondary" icon="refresh" onclick={() => onconfirm('wait-update')}>仅本次空闲时安装…</Button>{/if}
           <Button variant="primary" icon="refresh" disabled={!canApply} onclick={() => onconfirm('apply-update')}>{canApply ? '重启助手并安装…' : '等待可安全安装'}</Button>
         {:else if status === 'failure'}<Button variant="secondary" onclick={() => onopen('help', 'diagnostics')}>查看诊断</Button>
         {:else if status === 'downloading'}<Button variant="secondary" onclick={() => void app.cancelAppUpdate()}>取消下载</Button>
@@ -135,7 +141,11 @@
     <div class="section-heading"><h2>更新偏好</h2></div>
     <div class="surface settings-list update-settings">
       <div class="settings-row"><span class="settings-icon"><Icon name="refresh" size={17}/></span><div class="settings-copy"><strong>启动时检查更新</strong><span>检查失败不会影响助手启动</span></div><Toggle checked={app.preferences.checkUpdates} label="启动时检查更新" onchange={(v) => app.preference('checkUpdates', v)}/></div>
-      <div class="settings-row"><span class="settings-icon"><Icon name="download" size={17}/></span><div class="settings-copy"><strong>自动下载并在空闲时安装</strong><span>默认关闭；有活动任务、待发通知或状态未知时等待</span></div><Toggle checked={app.preferences.automaticUpdates} label="自动下载并在空闲时安装" onchange={(v) => app.preference('automaticUpdates', v)}/></div>
+      <div class="settings-row"><span class="settings-icon"><Icon name="download" size={17}/></span><div class="settings-copy"><strong>自动下载并在空闲时安装</strong><span>
+          {#if app.autoSave === 'saving'}正在保存，暂不自动下载或安装。
+          {:else if app.autoSave === 'unconfirmed'}本次自动更新已暂停，请核对偏好后重新设置。
+          {:else}默认关闭。有活动任务、待发通知或状态未知时等待。{/if}
+        </span></div><Toggle disabled={app.autoSave === 'saving' || status === 'installing'} checked={app.preferences.automaticUpdates} label="自动下载并在空闲时安装" onchange={(v) => app.preference('automaticUpdates', v)}/></div>
     </div>
   </section>
 </div>

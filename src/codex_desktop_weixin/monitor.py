@@ -154,7 +154,7 @@ class DesktopMonitor:
         self.tailer.checkpoint = self.machine.checkpoint()
         self.notifier = NotificationDispatcher(self.paths["root"])
         self.metadata = ThreadMetadataResolver(config.codex_home)
-        self.events: queue.Queue[DirectoryChange] = queue.Queue()
+        self.events: queue.Queue[DirectoryChange | None] = queue.Queue()
         self.watchers: list[WindowsDirectoryWatcher] = []
         self._watch_roots: list[Path] = []
         self.last_reconciliation = 0.0
@@ -868,6 +868,11 @@ class DesktopMonitor:
         self._sync_maintenance_marker()
         status = get_codex_desktop_process_status()
         now = time.monotonic()
+        if status.desktop_alive is None:
+            # An unreadable sample is not evidence for either exit grace period.
+            self.process_missing_since = self.desktop_missing_since = None
+            self.last_process_check = now
+            return
         previous_desktop_alive = bool(self.last_process_status and self.last_process_status.desktop_alive)
         if status.desktop_alive:
             self.process_missing_since = None
@@ -979,23 +984,31 @@ class DesktopMonitor:
         on_started: Callable[[], None] | None = None,
     ) -> None:
         started = time.monotonic()
+
+        def stopping() -> bool:
+            return (self.exit_requested
+                    or (duration_seconds is not None and time.monotonic() - started >= duration_seconds)
+                    or (self.paths["root"] / "stop.request").exists())
+
         try:
             self.start()
+            self.notifier.start_delivery(stopping=stopping, wake=lambda: self.events.put(None))
             if on_started is not None:
                 on_started()
-            while (
-                not self.exit_requested
-                and (duration_seconds is None or time.monotonic() - started < duration_seconds)
-                and not (self.paths["root"] / "stop.request").exists()
-            ):
+            while not stopping():
                 try:
-                    change = self.events.get(timeout=30.0 if self._standby() else 1.0)
+                    timeout = 30.0 if self._standby() else 1.0
+                    if self.notifier.scanning:
+                        timeout = 0.02
+                    change = self.events.get(timeout=timeout)
                 except queue.Empty:
                     change = None
                 if self.exit_requested:
                     break
                 if change is not None:
                     self._guard('change', lambda: self._handle_change(change))
+                    if self.exit_requested:
+                        break
                 now = time.monotonic()
                 standby = self._standby()
                 if now - self.last_reconciliation >= (120.0 if standby else self.config.reconciliation_seconds):
@@ -1003,8 +1016,13 @@ class DesktopMonitor:
                 if now - self.last_process_check >= (30.0 if standby else self.config.process_check_seconds):
                     self._guard('process-check', self._check_processes)
                 self._guard('state-tick', lambda: self._emit(self.machine.tick()))
-                self._guard('notification-flush', lambda: self.notifier.flush(max_items=1))
+                if not stopping():
+                    self._guard('notification-flush', lambda: self.notifier.flush(max_items=1, scan_seconds=0.08))
         finally:
+            self.exit_requested = True
+            # Keep ownership until the last gateway call has returned and its
+            # result has been processed, even on watcher or monitor failure.
+            self._guard('notification-finish', self.notifier.stop_delivery)
             self.close()
             if self.config.manage_cc_connect:
                 stop_cc_connect_service(self.paths["root"])

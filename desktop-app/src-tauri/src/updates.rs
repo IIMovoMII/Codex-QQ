@@ -170,6 +170,49 @@ async fn download(app: &AppHandle) -> Result<serde_json::Value, String> {
         serde_json::json!({"status":"verified","version":update.version,"packageId":package_id(&update),"bytes":size}),
     )
 }
+
+#[derive(Debug, PartialEq)]
+enum Preparation {
+    Waiting(serde_json::Value),
+    Prepared,
+}
+
+// Only an explicit, matching preparation permits consuming the download.
+// A wait is a completed probe, never permission to start an installer.
+fn preparation(reply: &serde_json::Value, id: &str, version: &str) -> Result<Preparation, String> {
+    let update = &reply["data"]["update"];
+    if reply["status"] == "confirmed" && reply["operationId"] == id && reply["preview"] == false {
+        match update["status"].as_str() {
+            Some("prepared") if update["version"] == version => return Ok(Preparation::Prepared),
+            Some("waiting") if update["guard"]["allowed"] == false => {
+                return Ok(Preparation::Waiting(update.clone()));
+            }
+            _ => {}
+        }
+    }
+    Err("update_intent_not_confirmed".into())
+}
+
+fn install_after_shutdown(
+    stopped: bool,
+    data: &Mutex<Data>,
+    install: impl FnOnce(Vec<u8>) -> bool,
+) -> Result<(), String> {
+    if !stopped {
+        return Err("update_shutdown_not_confirmed".into());
+    }
+    let bytes = data
+        .lock()
+        .map_err(|_| "update_busy")?
+        .bytes
+        .take()
+        .ok_or("verified_download_required")?;
+    if !install(bytes) {
+        return Err("update_install_not_confirmed".into());
+    }
+    Ok(())
+}
+
 async fn apply(
     app: &AppHandle,
     id: &str,
@@ -181,43 +224,43 @@ async fn apply(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app2.state::<BridgeState>();
         let mut bridge = state.0.lock().map_err(|_| "service_busy")?;
-        let guard =
-            bridge.request(serde_json::json!({"command":"get_update_guard","params":{}}))?;
-        if guard["status"] != "confirmed" || guard["data"]["guard"]["allowed"] != true {
-            return Ok(serde_json::json!({"status":"waiting","guard":guard["data"]["guard"]}));
-        }
         let state = app2.state::<Updates>();
-        let (update, bytes) = {
-            let mut value = state.data.lock().map_err(|_| "update_busy")?;
+        let (update, digest) = {
+            let value = state.data.lock().map_err(|_| "update_busy")?;
             let update = value.update.clone().ok_or("update_check_required")?;
             if package_id(&update) != expected {
                 return Err("verified_download_required".into());
             }
-            (
-                update,
-                value.bytes.take().ok_or("verified_download_required")?,
-            )
+            let bytes = value.bytes.as_ref().ok_or("verified_download_required")?;
+            update
+                .verify(bytes)
+                .map_err(|_| "update_signature_failed")?;
+            (update, format!("{:x}", Sha256::digest(bytes)))
         };
-        update
-            .verify(&bytes)
-            .map_err(|_| "update_signature_failed")?;
+        // The bridge performs the final idle check after joining its listener.
+        // The exclusive update operation keeps this verified download stable.
         let intent = bridge.request(serde_json::json!({
             "requestId":id, "command":"begin_update", "params":{
                 "version":update.version, "sourceVersion":update.current_version,
-                "sha256":format!("{:x}",Sha256::digest(&bytes))
+                "sha256":digest, "confirmOnShutdown":true
             }
         }))?;
-        if intent["status"] != "confirmed" {
-            return Err("update_intent_not_confirmed".into());
+        if let Preparation::Waiting(waiting) = preparation(&intent, &id, &update.version)? {
+            return Ok(waiting);
         }
-        bridge.shutdown();
-        // Official updater re-verifies, starts NSIS and exits this process.
-        // NSIS owns program rollback. Binding and data remain outside it.
-        if update.install(bytes).is_err() {
-            *bridge = crate::bridge::ServiceBridge::spawn(&app2);
-            let _ = bridge
-                .request(serde_json::json!({"command":"fail_update","params":{"operationId":id}}));
-            return Err("update_install_not_confirmed".into());
+        // The official updater re-verifies, starts NSIS and exits this process.
+        let result =
+            install_after_shutdown(bridge.shutdown_for_update(&id), &state.data, |bytes| {
+                update.install(bytes).is_ok()
+            });
+        if let Err(error) = result {
+            if bridge.exited() {
+                *bridge = crate::bridge::ServiceBridge::spawn(&app2);
+                let _ = bridge.request(
+                    serde_json::json!({"command":"fail_update","params":{"operationId":id}}),
+                );
+            }
+            return Err(error);
         }
         Ok(serde_json::json!({"status":"installing"}))
     })
@@ -260,4 +303,64 @@ pub fn verify_cli(
     update
         .verify(&bytes)
         .map_err(|_| "package_signature_or_signed_version_invalid".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{install_after_shutdown, preparation, Data, Mutex, Preparation};
+    use serde_json::json;
+
+    #[test]
+    fn only_matching_preparation_can_consume_download() {
+        let mut reply = json!({
+            "status":"confirmed", "operationId":"attempt", "preview":false,
+            "data":{"update":{"status":"prepared","version":"2.0.0"}}
+        });
+        assert_eq!(
+            preparation(&reply, "attempt", "2.0.0"),
+            Ok(Preparation::Prepared)
+        );
+        reply["preview"] = json!(true);
+        assert!(preparation(&reply, "attempt", "2.0.0").is_err());
+        reply["preview"] = json!(false);
+        assert!(preparation(&reply, "old", "2.0.0").is_err());
+        assert!(preparation(&reply, "attempt", "2.0.1").is_err());
+        reply["status"] = json!("unknown");
+        assert!(preparation(&reply, "attempt", "2.0.0").is_err());
+        reply["status"] = json!("confirmed");
+        for update in [
+            json!({"status":"waiting","guard":{"allowed":true}}),
+            json!({"status":"waiting"}),
+            json!({"status":"installed","version":"2.0.0"}),
+            json!({"status":"prepared"}),
+            json!({}),
+        ] {
+            reply["data"]["update"] = update;
+            assert!(preparation(&reply, "attempt", "2.0.0").is_err());
+        }
+    }
+
+    #[test]
+    fn late_notification_returns_a_wait_to_the_window() {
+        let blocked = json!({"status":"waiting","guard":{
+            "allowed":false,"reason":"delivery_pending","count":1
+        }});
+        let reply = json!({"status":"confirmed","operationId":"attempt","preview":false,"data":{"update":blocked}});
+        assert_eq!(
+            preparation(&reply, "attempt", "2.0.0"),
+            Ok(Preparation::Waiting(blocked))
+        );
+    }
+
+    #[test]
+    fn failed_shutdown_keeps_package_and_does_not_invoke_installer() {
+        let data = Mutex::new(Data {
+            bytes: Some(vec![1, 2, 3]),
+            ..Data::default()
+        });
+        assert!(install_after_shutdown(false, &data, |_| panic!("unexpected installer")).is_err());
+        assert_eq!(data.lock().unwrap().bytes, Some(vec![1, 2, 3]));
+        assert!(install_after_shutdown(true, &data, |bytes| bytes == [1, 2, 3]).is_ok());
+        assert!(install_after_shutdown(true, &data, |_| panic!("second installer")).is_err());
+    }
 }

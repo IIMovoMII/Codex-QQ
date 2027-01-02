@@ -1,5 +1,6 @@
 <script lang="ts">
   import { app } from '../app/state.svelte';
+  import { deliveriesFor } from '../preview/fixtures';
   import type { Page, Scenario } from '../bridge/contracts';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
@@ -28,7 +29,7 @@
   <section class="gallery-tool surface">
     <div><h2>示例状态</h2><p class="muted small">更改只影响当前页面的合成样本，不读本机服务。</p></div>
     <Segmented label="预览状态" value={app.scenario} onchange={(value) => app.setScenario(value as Scenario)} options={[{value:'ready',label:'就绪'},{value:'verified',label:'已确认实收'},{value:'limited',label:'控制受限'},{value:'offline',label:'QQ 离线'},{value:'stopped',label:'已停止'},{value:'unknown',label:'未知'},{value:'empty',label:'空通知'},{value:'unconfigured',label:'未配置'}]}/>
-    <div class="row gallery-state"><Pill tone={app.scenario === 'ready' ? 'success' : app.scenario === 'unknown' ? 'warning' : app.scenario === 'offline' ? 'danger' : 'neutral'}>助手：{app.snapshot.runtime === 'ready' ? '运行中（示例）' : app.snapshot.runtime === 'stopped' ? '已停止（示例）' : '未知（示例）'}</Pill><Pill tone={app.snapshot.qq === 'ready' ? 'success' : app.snapshot.qq === 'offline' ? 'danger' : 'warning'}>QQ：{app.snapshot.qq === 'ready' ? '已连接（示例）' : app.snapshot.qq === 'offline' ? '离线（示例）' : '待核对（示例）'}</Pill><Pill tone="neutral">{app.deliveries.length} 条合成通知</Pill></div>
+    <div class="row gallery-state"><Pill tone={app.scenario === 'ready' ? 'success' : app.scenario === 'unknown' ? 'warning' : app.scenario === 'offline' ? 'danger' : 'neutral'}>助手：{app.snapshot.runtime === 'ready' ? '运行中（示例）' : app.snapshot.runtime === 'stopped' ? '已停止（示例）' : '未知（示例）'}</Pill><Pill tone={app.snapshot.qq === 'ready' ? 'success' : app.snapshot.qq === 'offline' ? 'danger' : 'warning'}>QQ：{app.snapshot.qq === 'ready' ? '已连接（示例）' : app.snapshot.qq === 'offline' ? '离线（示例）' : '待核对（示例）'}</Pill><Pill tone="neutral">{deliveriesFor(app.scenario).length} 条合成通知</Pill></div>
   </section>
   <div class="gallery-nav-grid">{#each pages as item}<button class="gallery-page-card surface" onclick={() => item.page === 'settings' ? app.navigate('settings','appearance') : onopen(item.page)}><span class="settings-icon"><Icon name={item.icon} size={20}/></span><span><strong>{item.title}</strong><small>{item.note}</small></span><Icon name="right" size={17}/></button>{/each}</div>
   <section class="page-section">

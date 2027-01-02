@@ -94,13 +94,19 @@ class ResidentApplication:
         self.error_type = ''
         self.cc_status = '未启动'
         self.owns_runtime = False
+        self.gateway_stopped = True
         self.closed = False
+        self.stopping = False
+        self._stop_lock = threading.Lock()
+        self._ready_lock = threading.Lock()
 
     def log(self, event: str, **fields) -> None:
         append_json_line(self.paths['logs'] / 'app.jsonl',
                          {'at': time.time(), 'event': event, 'pid': os.getpid(), **fields})
 
     def start(self) -> bool:
+        if self.lock is not None or self.closed or self.stopping:
+            return False
         self.lock = acquire_file_lock(self.paths['state'] / 'app.lock')
         if self.lock is None:
             return False
@@ -122,6 +128,7 @@ class ResidentApplication:
                 if read_monitor_pid(self.data_dir):
                     raise RuntimeError('previous-monitor-did-not-stop')
             self.owns_runtime = True
+            self.gateway_stopped = False
             (self.data_dir / 'stop.request').unlink(missing_ok=True)
             # Capture once, then remove inherited Desktop-generation state.
             # Future native hints come from fresh Codex hooks, not our old env.
@@ -145,42 +152,86 @@ class ResidentApplication:
                 exit_with_desktop=False, manage_cc_connect=False, low_power_idle=True))
             self.worker = threading.Thread(target=self._monitor, name='codex-monitor', daemon=True)
             self.worker.start()
-            if not self.ready.wait(8) or self.ended.is_set():
-                raise RuntimeError('monitor-not-ready')
-            atomic_write_json(self.paths['state'] / 'app.json',
-                              {'version': 1, 'pid': os.getpid(), 'ready': True, 'mode': 'independent'})
-            self.log('ready', cc_status=self.cc_status)
+            started = self.ready.wait(8)
+            with self._ready_lock:
+                if not started or self.ended.is_set() or self.stopping:
+                    raise RuntimeError('monitor-not-ready')
+                atomic_write_json(self.paths['state'] / 'app.json',
+                                  {'version': 1, 'pid': os.getpid(), 'ready': True, 'mode': 'independent'})
+                self.log('ready', cc_status=self.cc_status)
             return True
         finally:
             os.close(maintenance[0])
 
     def _monitor(self) -> None:
         def ready() -> None:
-            write_monitor_pid(self.data_dir, ready=True)
-            self.ready.set()
+            with self._ready_lock:
+                if not self.stopping:
+                    write_monitor_pid(self.data_dir, ready=True)
+                    self.ready.set()
         try:
             self.monitor.run(on_started=ready)
         except Exception as error:
             self.error_type = type(error).__name__
             self.log('monitor-error', error_type=self.error_type)
         finally:
-            self.ended.set()
-            self.ready.set()
-            clear_monitor_pid(self.data_dir)
+            with self._ready_lock:
+                unexpected = not self.stopping
+                self.stopping = True
+                self.ended.set()
+                self.ready.set()
+            try:
+                clear_monitor_pid(self.data_dir)
+            finally:
+                # The desktop host can stay alive indefinitely without another
+                # request. As with a slow stop, a separate owner joins us first.
+                if unexpected:
+                    self._schedule_cleanup()
 
     def stop_requested(self) -> bool:
         return self.ended.is_set() or (self.data_dir / 'stop.request').exists()
 
-    def stop(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        try:
-            if self.monitor is not None:
-                self.monitor.exit_requested = True
-                self.monitor.events.put(DirectoryChange(self.paths['incoming'], None, 'app-stop'))
-            if self.worker is not None:
+    def stop(self) -> bool:
+        """Retain the lifetime lock and gateway until the monitor really exits."""
+        with self._stop_lock:
+            if self.closed:
+                return True
+            with self._ready_lock:
+                requested = not self.stopping
+                if requested:
+                    self.stopping = True
+                    if self.monitor is not None:
+                        self.monitor.exit_requested = True
+                        self.monitor.events.put(DirectoryChange(self.paths['incoming'], None, 'app-stop'))
+                    if self.owns_runtime and self.worker is not None and self.worker.is_alive():
+                        try:
+                            write_monitor_pid(self.data_dir, ready=False)
+                        except OSError:
+                            clear_monitor_pid(self.data_dir)
+            if requested and self.worker is not None and self.worker.is_alive():
                 self.worker.join(timeout=5)
+                if self.worker.is_alive():
+                    # A late exit must finish cleanup even without another UI request.
+                    self._schedule_cleanup()
+                    return False
+            if self.worker is not None and self.worker.is_alive():
+                return False
+            self._finish_stop()
+            return True
+
+    def _schedule_cleanup(self) -> None:
+        threading.Thread(target=self._await_exit, name='monitor-stop', daemon=False).start()
+
+    def _await_exit(self) -> None:
+        self.worker.join()
+        with self._stop_lock:
+            if not self.closed:
+                self._finish_stop()
+
+    def _finish_stop(self) -> None:
+        # Called only under _stop_lock, after join. No old worker can clear
+        # the next owner's marker after the lifetime lock is released.
+        try:
             if self.owns_runtime:
                 # Only our identity-checked gateway; never Codex or arbitrary PIDs.
                 maintenance = acquire_file_lock(self.paths['state'] / 'autostart.lock')
@@ -191,7 +242,8 @@ class ResidentApplication:
                 if maintenance is not None:
                     try:
                         stopped = stop_cc_connect_service(self.data_dir, timeout_seconds=2)
-                        self.log('gateway-stopped', confirmed=bool(stopped.get('cc_connect_stopped')))
+                        self.gateway_stopped = stopped.get('cc_connect_stopped') is True
+                        self.log('gateway-stopped', confirmed=self.gateway_stopped)
                     finally:
                         os.close(maintenance[0])
                 else:
@@ -204,6 +256,8 @@ class ResidentApplication:
             if self.lock is not None:
                 os.close(self.lock[0])
                 self.lock = None
+            self.closed = True
+            self.stopping = False
 
     def status_text(self) -> str:
         status = self.monitor.last_process_status if self.monitor else None

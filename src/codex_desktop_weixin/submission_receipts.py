@@ -187,7 +187,11 @@ def observed_status(receipt: dict, queue_path: Path, snapshot: Any) -> dict:
         current = read_queued_item(queue_path, receipt['thread_id'], receipt['queue_id'],
                                   text_digest=receipt.get('text_digest'))
         if current is not None:
-            return {**result, 'status': 'queued', 'payload_verified': current['payload_verified'],
+            if current['client_id'] and result['client_id'] and current['client_id'] != result['client_id']:
+                result['reason'] = 'queue-client-id-conflicts-with-receipt'
+                return result
+            return {**result, 'status': 'queued', 'client_id': current['client_id'] or result['client_id'],
+                    'payload_verified': current['payload_verified'],
                     'reason': None if current['payload_verified'] else 'queued-row-payload-not-verified'}
         if result['reason'] not in ('desktop-history-read-failed', 'desktop-history-summary-incomplete'):
             result['reason'] = 'absent-from-queue-and-no-accepted-turn'
@@ -196,11 +200,39 @@ def observed_status(receipt: dict, queue_path: Path, snapshot: Any) -> dict:
     return result
 
 
+def checked_status(receipt: dict, value: dict) -> dict:
+    """Keep a previously verified identity even if the next read fails or conflicts."""
+    known = receipt.get('client_id')
+    fallback = {'status': 'unconfirmed', 'client_id': known}
+    if not isinstance(value, dict):
+        return fallback
+    client = value.get('client_id')
+    if client is not None and (not isinstance(client, str) or not ID.fullmatch(client)):
+        return fallback
+    if known and client and known != client:
+        return {**fallback, 'reason': 'queue-client-id-conflicts-with-receipt'}
+    if value.get('status') == 'queued':
+        if value.get('payload_verified') is not True:
+            return {**fallback, 'reason': 'queued-row-payload-not-verified'}
+        return {**value, 'client_id': known or client}
+    if value.get('status') == 'entered':
+        turn = value.get('turn_id')
+        if client and isinstance(turn, str) and ID.fullmatch(turn):
+            return value
+        return fallback
+    # The first sample can prove the client identity even when the second
+    # no longer sees a queue row. Keep it for the next read-only history query.
+    if value.get('status') == 'unconfirmed':
+        fallback['client_id'] = known or client
+    reason = value.get('reason')
+    return {**fallback, 'reason': reason if isinstance(reason, str) else None}
+
+
 def status_text(value: dict) -> str:
     reason = value.get('reason')
     status = value.get('status')
     if reason == 'queued-row-payload-not-verified':
-        return '正在排队：本地原生队列里存在该编号，但正文结构或摘要与发送回执不能核对，无法证明仍是原消息。不会删除或重发；请检查 Desktop 队列中的原文。'
+        return '本机队列里存在该编号，但正文结构或摘要与发送回执无法核对。不会删除或重发。请在电脑查看队列原文。'
     if status == 'queued':
         return '正在排队：查询时这条消息仍在原生队列，尚未确认开始。任务被暂停后，旧排队项可能继续等待处理。'
     if status == 'entered':

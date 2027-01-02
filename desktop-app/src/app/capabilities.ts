@@ -7,12 +7,12 @@ export function capabilities(s: Snapshot, loaded: boolean) {
   const check = status('待核对', 'warning');
   const online = status('已连接', 'success');
   const configured = loaded && s.configured;
-  const qq = !loaded ? check : !configured ? status('未配置', 'neutral')
+  const qq = !loaded || s.configurationIssue ? check : !configured ? status('未配置', 'neutral')
     : s.qq === 'ready' ? online : s.qq === 'offline' ? status('已离线', 'danger') : check;
   const codex = !loaded ? check : s.codex === 'ready' ? online
     : s.codex === 'limited' ? status('控制受限', 'warning')
     : s.codex === 'offline' ? status('未连接', 'neutral') : check;
-  const blocked = !loaded ? check : s.migrationRequired ? status('待迁移', 'warning')
+  const blocked = !loaded || s.configurationIssue ? check : s.migrationRequired ? status('待迁移', 'warning')
     : !configured ? status('待配置', 'neutral')
     : s.runtime === 'stopped' ? status('已停止', 'warning')
     : s.runtime !== 'ready' ? check
@@ -34,6 +34,7 @@ export function summary(s: Snapshot, loaded: boolean, failed: boolean) {
   }
   if (!loaded) return failed ? state('状态待核对', '无法读取本机服务，请重新检查。', 'warning', '查看诊断', 'diagnostics')
     : state('正在读取状态', '正在检查本机服务与连接。', 'info');
+  if (s.configurationIssue) return state('QQ 配置待核对', '无法确认原有机器人和接收会话。已保留配置文件。', 'warning', '查看诊断', 'diagnostics');
   if (s.migrationRequired) return state('需要迁移', '先核对安装路径和原有绑定。', 'warning', '查看迁移', 'recovery');
   if (!s.configured) return state('尚未绑定 QQ', '连接机器人后，在 QQ 私聊中授权你的身份。', 'info', '继续配置', 'setup');
   if (s.runtime === 'stopped') return state('助手已停止', '启动助手后才能监听任务和接收 QQ 指令。', 'warning', '启动助手', 'start');

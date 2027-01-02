@@ -165,6 +165,22 @@ class ReceiptTests(QueueBase, unittest.TestCase):
         self.assertEqual(result['status'], 'entered')
         self.assertIn('已完成', status_text(result))
 
+    def test_second_queue_read_cannot_replace_the_user_message_identity(self):
+        def replace_item(_):
+            self.queue.add(payload={'clientUserMessageId': TURN, 'input': [{'type': 'text', 'text': TEXT}]})
+            return {'accepted_submissions': []}
+        observed = observed_status(receipt(), self.path, replace_item)
+        self.assertEqual(observed['status'], 'unconfirmed')
+        self.assertEqual(observed['reason'], 'queue-client-id-conflicts-with-receipt')
+        self.assertEqual(observed['client_id'], CLIENT)
+
+    def test_second_read_can_capture_a_late_verified_item(self):
+        item = read_queued_item(self.path, THREAD_A, QUEUE, text_digest=digest(TEXT))
+        with patch('submission_receipts.read_queued_item', side_effect=[None, item]):
+            observed = observed_status(receipt(), self.path, lambda _: {})
+        self.assertEqual(observed['status'], 'queued')
+        self.assertEqual(observed['client_id'], CLIENT)
+
     def test_ambiguous_duplicate_client_is_not_success(self):
         item = {'client_id': CLIENT, 'turn_id': TURN, 'status': 'inProgress'}
         result = observed_status(receipt(), self.path, lambda _: {'accepted_submissions': [item, item]})
@@ -252,6 +268,17 @@ class ReceiptBackendTests(QueueBase, unittest.TestCase):
         self.assertEqual(b.remove_submission(receipt(), catalog, 'same-process')['state'], 'unknown')
         self.assertTrue(read_queued_item(self.path, THREAD_A, QUEUE))
 
+    def test_changed_client_after_confirmation_blocks_native_removal(self):
+        b = self.backend()
+        catalog = type('Catalog', (), {'queue_path': self.path})()
+        self.queue.add(payload={'clientUserMessageId': TURN, 'input': [{'type': 'text', 'text': TEXT}]})
+        previous = {'status': 'queued', 'client_id': CLIENT, 'payload_verified': True}
+        with patch.object(b, 'submission_status', return_value=previous):
+            result = b.remove_submission(receipt(), catalog, 'same-process')
+        self.assertEqual(self.calls, [])
+        self.assertEqual(result['state'], 'rejected')
+        self.assertIsNotNone(read_queued_item(self.path, THREAD_A, QUEUE))
+
     def test_native_consumption_wins_delete_race_without_deleting_other_ids(self):
         b = self.backend()
         def consumed(*args, **kwargs):
@@ -281,7 +308,8 @@ class ReceiptRouterTests(unittest.TestCase):
 
     def setUp(self):
         fixtures.ControlRouterTests.setUp(self)
-        self.backend.submission_status = lambda data, catalog, conn: {'status': 'queued', 'client_id': CLIENT}
+        self.backend.submission_status = lambda data, catalog, conn: {
+            'status': 'queued', 'client_id': CLIENT, 'payload_verified': True}
         self.removed = []
         def remove(data, catalog, conn):
             self.removed.append(data['queue_id'])
@@ -327,6 +355,84 @@ class ReceiptRouterTests(unittest.TestCase):
         self.assertIn('没有返回可匹配的队列编号', ack)
         self.assertIn('不会重发', ack)
         self.assertEqual(self.controller._resolve_quote('test|qqbot:user|user', ack)['kind'], 'thread')
+
+    def test_ack_survives_local_card_write_failure_without_offering_a_missing_card(self):
+        card = self.send('/use ' + THREAD_A)
+        with patch.object(self.store, 'reference', side_effect=sqlite3.OperationalError('locked')):
+            first = self.send(TEXT, quote=card, message_id='save-card')
+        self.assertIn(QUEUE, first)
+        self.assertIn('不会重发', first)
+        self.assertNotIn('引用本条', first)
+        self.assertNotIn('引用标识', first)
+        self.assertEqual(self.send(TEXT, quote=card, message_id='save-card'), first)
+        self.assertEqual(self.calls, [(THREAD_A, TEXT)])
+
+    def test_verified_identity_survives_queue_consumption_during_first_query(self):
+        queue_path = Path(self.tmp.name) / 'queue.sqlite'
+        queue = QueueFixture(queue_path)
+
+        def query(data, *_):
+            def snapshot(_):
+                queue.consume()
+                return {'accepted_submissions': []}
+            return observed_status(data, queue_path, snapshot)
+
+        self.backend.submission_status = query
+        ack = self.send(TEXT, quote=self.send('/use ' + THREAD_A))
+        ref = self.controller._resolve_quote('test|qqbot:user|user', ack)
+        self.assertEqual(ref['data']['client_id'], CLIENT)
+        self.assertNotIn('已进入对话', ack)
+        self.backend.submission_status = lambda data, *_: observed_status(data, queue_path, lambda _: {
+            'accepted_submissions': [{'client_id': CLIENT, 'turn_id': TURN, 'status': 'completed'}]})
+        self.assertIn('已完成', self.send('状态', quote=ack))
+        self.assertEqual(self.calls, [(THREAD_A, TEXT)])
+
+    def test_unconfirmed_status_never_offers_delete_or_replaces_a_known_client(self):
+        card = self.send('/use ' + THREAD_A)
+        self.backend.submission_status = lambda *args: {
+            'status': 'queued', 'client_id': CLIENT, 'payload_verified': True}
+        ack = self.send(TEXT, quote=card)
+        for index, observed in enumerate((
+                {'status': 'unconfirmed', 'reason': 'queue-or-desktop-read-error:OperationalError'},
+                {'status': 'queued', 'payload_verified': False, 'client_id': None},
+                {'status': 'entered', 'client_id': TURN, 'turn_id': TURN},
+                {'status': 'entered', 'client_id': CLIENT},
+                {'status': 'queued', 'payload_verified': 'false'},
+                None)):
+            ident = f'check-{index}'
+            with self.subTest(index=index), patch.object(self.backend, 'submission_status', return_value=observed):
+                reply = self.send('状态', quote=ack, message_id=ident)
+                self.assertEqual(fixtures.ControlRouterTests.receipt(self, ident), ('unknown', reply))
+                self.assertNotIn('已进入对话', reply)
+                self.assertNotIn('回复“删除”', reply)
+                self.assertIn(QUEUE, reply)
+                if index == 0:
+                    self.assertIn('数据库', reply)
+                ref = self.controller._resolve_quote('test|qqbot:user|user', reply)
+                self.assertEqual(ref['data']['client_id'], CLIENT)
+        self.assertEqual(self.calls, [(THREAD_A, TEXT)])
+        self.assertEqual(self.removed, [])
+
+    def test_failed_lookup_after_ack_allows_another_read_only_query(self):
+        card = self.send('/use ' + THREAD_A)
+        results = [{'status': 'unconfirmed', 'reason': 'desktop-history-summary-incomplete'},
+                   OSError('read failed'), {'status': 'queued', 'client_id': CLIENT, 'payload_verified': True}]
+        with patch.object(self.backend, 'submission_status', side_effect=results) as lookup:
+            ack = self.send(TEXT, quote=card, message_id='initial')
+            self.assertEqual(fixtures.ControlRouterTests.receipt(self, 'initial'), ('unknown', ack))
+            self.assertIn('无法核对', ack)
+            self.assertNotIn('回复“删除”', ack)
+            self.assertIn(QUEUE, ack)
+            retry = self.send('状态', quote=ack, message_id='lookup')
+            self.assertEqual(fixtures.ControlRouterTests.receipt(self, 'lookup'), ('unknown', retry))
+            self.assertIn(QUEUE, retry)
+            self.assertIn('未确认', retry)
+            self.assertIn('不会重发', retry)
+            current = self.send('队列', quote=retry, message_id='lookup-again')
+            self.assertEqual(fixtures.ControlRouterTests.receipt(self, 'lookup-again'), ('confirmed', current))
+            self.assertIn('正在排队', current)
+            self.assertEqual(lookup.call_count, 3)
+        self.assertEqual(self.calls, [(THREAD_A, TEXT)])
 
     def test_status_can_show_entered_completed_without_another_send(self):
         ack = self.send(TEXT, quote=self.send('/use ' + THREAD_A))

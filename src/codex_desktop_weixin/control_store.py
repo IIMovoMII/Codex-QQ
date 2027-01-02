@@ -15,19 +15,9 @@ class ControlStore:
     VERSION = 2
     MAX_THREAD_REFS_PER_SCOPE = 256
 
-    def __init__(self, path: Path, *, legacy_routes: Path | None = None) -> None:
+    def __init__(self, path: Path) -> None:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
-        legacy_value = None
-        if legacy_routes is not None and legacy_routes.exists():
-            try:
-                legacy_value = json.loads(legacy_routes.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as error:
-                raise ValueError("Invalid legacy routes; preserved without migration") from error
-            if not isinstance(legacy_value, dict) or not all(
-                isinstance(k, str) and isinstance(v, str) for k, v in legacy_value.items()
-            ):
-                raise ValueError("Invalid legacy routes; preserved without migration")
         with self.connect() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, self.VERSION):
@@ -47,33 +37,30 @@ class ControlStore:
                     online INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS bridge_sessions(
                     scope TEXT PRIMARY KEY, started REAL NOT NULL);
-                CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS legacy_selections(scope TEXT PRIMARY KEY, thread_id TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS operations(
                     scope TEXT NOT NULL, key TEXT NOT NULL, state TEXT NOT NULL,
                     reply TEXT NOT NULL DEFAULT '', updated REAL NOT NULL,
                     PRIMARY KEY(scope,key));
             """)
             db.execute(f"PRAGMA user_version={self.VERSION}")
-            if legacy_routes is not None and not db.execute(
-                "SELECT 1 FROM meta WHERE key='legacy_import'"
-            ).fetchone():
-                if legacy_routes.exists():
-                    db.executemany("INSERT OR IGNORE INTO legacy_selections VALUES(?,?)", legacy_value.items())
-                db.execute("INSERT INTO meta VALUES('legacy_import','1')")
 
     @staticmethod
-    def _operation_unknown_reply(key: str) -> str:
+    def operation_label(key: str) -> str:
         prefix = key.split(':', 1)[0]
-        action = {
+        return {
             'submission-delete': '删除发送回执对应的队列消息',
             'queue-delete': '删除所选队列消息',
             'queue-guide': '删除队列消息并引导当前任务',
             'request': '回答原生问题或审批',
             'fork': '创建对话分支',
+            'create': '创建对话',
             'permission-flow': '修改对话权限',
         }.get(prefix, '执行这张操作卡')
-        return (f'本机记录显示“{action}”在上次处理期间中断；原生调用可能未发出，也可能已受理。'
+
+    @staticmethod
+    def _operation_unknown_reply(key: str) -> str:
+        action = ControlStore.operation_label(key)
+        return (f'本机记录显示“{action}”尚无完成回执，可能仍在处理或已中断。原生调用可能未发出，也可能已受理。'
                 '不会自动重试。请先检查目标对话的实际状态，再决定是否发起新操作。')
 
     def begin_bridge_session(self, scope: str, *, now: float | None = None) -> float:
@@ -104,24 +91,10 @@ class ControlStore:
         finally:
             db.close()
 
-    def selection(self, scope: str, legacy_scope: str = "") -> str | None:
+    def clear_legacy_selection(self, scope: str) -> None:
+        # Keep /forget for upgraded profiles. No command reads a saved target.
         with self.connect() as db:
-            row = db.execute("SELECT thread_id FROM selections WHERE scope=?", (scope,)).fetchone()
-            if row:
-                return row[0]
-            old = db.execute("SELECT thread_id FROM legacy_selections WHERE scope=?", (legacy_scope,)).fetchone()
-            if old:
-                db.execute("INSERT OR IGNORE INTO selections VALUES(?,?)", (scope, old[0]))
-                db.execute("DELETE FROM legacy_selections WHERE scope=?", (legacy_scope,))
-                return old[0]
-        return None
-
-    def select(self, scope: str, thread_id: str | None) -> None:
-        with self.connect() as db:
-            if thread_id is None:
-                db.execute("DELETE FROM selections WHERE scope=?", (scope,))
-            else:
-                db.execute("INSERT INTO selections VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET thread_id=excluded.thread_id", (scope, thread_id))
+            db.execute("DELETE FROM selections WHERE scope=?", (scope,))
 
     def reference(self, scope: str, kind: str, data: Any, *, ttl: float | None = None) -> str:
         encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -130,11 +103,15 @@ class ControlStore:
             # Reuse permanent cards with identical targets (notably thread
             # receipts). Refreshing the same thread no longer grows refs forever.
             if ttl is None:
+                db.execute("BEGIN IMMEDIATE")
                 old = db.execute(
                     "SELECT id FROM refs WHERE scope=? AND kind=? AND data=? AND expires IS NULL ORDER BY created DESC LIMIT 1",
                     (scope, kind, encoded),
                 ).fetchone()
                 if old is not None:
+                    if kind == 'thread':
+                        # Retention follows the last time the user received this handle.
+                        db.execute("UPDATE refs SET created=? WHERE scope=? AND id=?", (now, scope, old[0]))
                     return str(old[0])
             token = secrets.token_urlsafe(9)
             db.execute("INSERT INTO refs VALUES(?,?,?,?,?,?)", (
@@ -169,8 +146,8 @@ class ControlStore:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT state,reply FROM receipts WHERE scope=? AND message_id=?", (scope, message_id)).fetchone()
             if row:
-                return row["reply"] or (f'QQ 消息 {message_id} 正在由另一请求处理；本次没有再次分派。'
-                                        '稍后查询该条回执，不要重复提交相同消息。')
+                return row["reply"] or ('这条 QQ 消息尚无完成回执。可能仍在处理，也可能上次处理中断。'
+                                        '助手没有再次分派。请先在目标对话核对实际状态。')
             db.execute("INSERT INTO receipts VALUES(?,?,?,'dispatching','',?)", (scope, message_id, sent_at, now))
         return None
 

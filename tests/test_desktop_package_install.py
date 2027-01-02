@@ -10,6 +10,7 @@ import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/codex_desktop_weixin'))
+import package_install
 from package_install import InstallTransaction, sha, child, installer_identity
 
 class PackageInstallTests(unittest.TestCase):
@@ -29,12 +30,21 @@ class PackageInstallTests(unittest.TestCase):
                 dummy=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'],creationflags=subprocess.CREATE_NO_WINDOW)
                 try:
                     tx=InstallTransaction(target)
-                    tx.prepare(incoming,bootstrap,dummy.pid)
+                    # LOCALAPPDATA does not isolate HKCU. Give both the parent
+                    # and the independent recovery process an empty registry set.
+                    source = Path(package_install.__file__).read_text(encoding='utf-8')
+                    entry = "if __name__ == '__main__':"
+                    self.assertEqual(source.count(entry), 1)
+                    isolated = root / 'maintenance.py'
+                    isolated.write_text(source.replace(entry, 'REGISTRY = ()\n' + entry), encoding='utf-8')
+                    with patch.object(package_install, 'REGISTRY', ()), patch.object(package_install, '__file__', str(isolated)):
+                        tx.prepare(incoming, bootstrap, dummy.pid)
+                    self.assertEqual(tx.read()[0]['registry'], {})
                     self.assertEqual(tx.read()[0]['installerCreated'],installer_identity(dummy.pid)[0])
                     (target/'component.py').write_bytes(b'interrupted-new')
                     dummy.terminate()
                     dummy.wait(timeout=5)
-                    tx.watcher.wait(timeout=10)
+                    self.assertEqual(tx.watcher.wait(timeout=10), 0)
                     self.assertEqual(tx.read()[0]['stage'],'rolled_back')
                     self.assertEqual((target/'component.py').read_bytes(),b'old')
                 finally:

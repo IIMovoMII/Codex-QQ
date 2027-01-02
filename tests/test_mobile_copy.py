@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/codex_desktop_weixin'))
+from control_context import build_card
 from mobile_copy import HELP_PAGES, help_text, notification_heading
 from models import Confidence, Notification, TurnState
 from notifier import format_notification
@@ -50,6 +51,6 @@ class HelpRoutingTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_help_on_an_operation_card_does_not_confirm_or_answer_it(self):
-        card = self.controller._card('test|qqbot:user|user', 'creation_prompt', {}, '测试卡片')
+        card = build_card(self.controller.store, 'test|qqbot:user|user', 'creation_prompt', {}, '测试卡片')
         self.assertIn('QQ 控制', self.send('帮助', quote=card))
         self.assertEqual(self.calls, [])

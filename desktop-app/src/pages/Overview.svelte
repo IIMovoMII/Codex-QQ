@@ -5,7 +5,8 @@
   import DeliveryDetail from '../components/DeliveryDetail.svelte';
   import { summary, capabilities } from '../app/capabilities';
   import PhoneTest from '../components/PhoneTest.svelte';
-  import { deliveryCounts, eventIcon, toneFor } from '../components/delivery';
+  import { notificationPage } from '../app/notifications.svelte';
+  import { eventIcon, toneFor } from '../components/delivery';
   import StatusGlass from '../components/StatusGlass.svelte';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
@@ -13,7 +14,8 @@
   import Pill from '../components/Pill.svelte';
   let { onconfirm, onopen }: { onconfirm: (kind: string) => void; onopen: (page: Page, sub?: string) => void } = $props();
   let selectedId = $state('');
-  const selected = $derived(app.deliveriesLoaded && app.deliveries.find(item => item.id === selectedId));
+  const history = notificationPage(() => ({ days: 7, event: 'all', category: 'all', offset: 0, limit: 3 }));
+  const selected = $derived(history.rows.find(item => item.id === selectedId));
   let menuOpen = $state(false);
   let menuAnchor: HTMLDivElement;
 
@@ -28,11 +30,10 @@
   }
   const overview = $derived(summary(app.snapshot, app.loaded, !!app.error));
   const resumeSetup = $derived(app.loaded && app.snapshot.configured && !app.snapshot.migrationRequired
-    && app.setup.phase === 'configured' && app.setup.step < 8);
+    && !app.setup.rebind && app.setup.phase === 'configured' && app.setup.step < 8);
   const link = $derived(capabilities(app.snapshot, app.loaded));
-  const recent = $derived(app.deliveries.filter(item => item.ageDays < 7));
-  const counts = $derived(deliveryCounts(recent));
-  const metrics = $derived([
+  const counts = $derived(history.counts);
+  const metrics = $derived(!counts ? [] : [
     { label: '待核对', value: counts.review, filter: 'review', tone: 'warning' },
     { label: '待投递', value: counts.pending, filter: 'pending', tone: 'info' },
     { label: '已送出', value: counts.sent, filter: 'sent', tone: 'success' },
@@ -90,6 +91,12 @@
       {/if}
     </div>
     <StatusGlass/>
+    {#if app.setup.rebind && !app.snapshot.migrationRequired}
+      <div class="rebind-draft">
+        <span>换绑尚未完成，当前仍使用原绑定。</span>
+        <Button variant="secondary" onclick={() => onopen('setup')}>继续换绑</Button>
+      </div>
+    {/if}
     {#if app.loaded && app.snapshot.configured && (link.canTest || app.receiptUncertain || app.snapshot.testSubmitted)}
       <div class="test-slot"><PhoneTest compact {onconfirm}/></div>
     {/if}
@@ -104,22 +111,26 @@
   <div class="work-grid">
     <section class="surface history">
       <div class="section-heading">
-        <div class="row"><h2>最近通知</h2><span class="small muted">{app.deliveriesLoaded && app.deliveries.length < app.deliveryTotal ? '已读取的近 7 天' : '近 7 天'}</span></div>
+        <div class="row"><h2>最近通知</h2><span class="small muted">{history.reading ? '近 7 天 · 仍在读取' : '近 7 天'}</span></div>
         <button class="text-button" onclick={() => onopen('notifications')}>查看全部 <Icon name="right" size={15}/></button>
       </div>
-      {#if !app.deliveriesLoaded}
+      {#if history.reading && !history.rows.length}
+        <div class="empty-compact" role="status"><Icon name="loader" class="spin"/>正在读取最近通知…</div>
+      {:else if history.failed}
         <div class="empty-compact"><Icon name="inbox"/><p>通知记录尚未核实</p><button class="text-button" onclick={() => onopen('notifications')}>查看通知记录</button></div>
-      {:else if !recent.length}
+      {:else if !history.rows.length}
         <div class="empty-compact"><Icon name="inbox" size={30}/><p>近 7 天没有通知</p><span>任务完成、出错或需要处理时，提醒会显示在这里。</span></div>
       {:else}
-        <div class="metrics">
-          {#each metrics as item}
-            <button onclick={() => onopen('notifications', item.filter)} aria-label="{item.label} {item.value} 条">
-              <span><i class="status-dot {item.tone}"></i>{item.label}</span><b>{item.value}</b>
-            </button>
-          {/each}
-        </div>
-        {#each recent.slice(0, 3) as item (item.id)}
+        {#if counts}
+          <div class="metrics">
+            {#each metrics as item}
+              <button onclick={() => onopen('notifications', item.filter)} aria-label="{item.label} {item.value} 条">
+                <span><i class="status-dot {item.tone}"></i>{item.label}</span><b>{item.value}</b>
+              </button>
+            {/each}
+          </div>
+        {/if}
+        {#each history.rows as item (item.id)}
           <button class="notice-row" onclick={() => selectedId = item.id}>
             <Icon name={eventIcon(item.event)} class={toneFor(item)} size={19}/>
             <strong>{item.title}</strong><time>{item.time}</time>
@@ -146,6 +157,7 @@
 </div>
 
 <style>
+  .rebind-draft { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding-top: 14px; color: var(--ink-soft); font-size: 14px; }
   .menu-anchor { position: relative; z-index: 3; }
   .menu-popover { position: absolute; top: calc(100% + 8px); right: 0; width: 185px; padding: 6px; border-radius: 17px; background: var(--glass-raised); box-shadow: var(--shadow-float); }
   .menu-popover button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 38px; padding: 0 11px; border: 0; border-radius: 11px; background: transparent; text-align: left; font-size: 14px; }

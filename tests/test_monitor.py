@@ -275,6 +275,26 @@ class MonitorRaceTests(unittest.TestCase):
             monitor._read_transcript(transcript)
             self.assertIn(("55555555-5555-5555-5555-555555555555", "t"), monitor.machine.turns)
 
+    def test_unknown_process_sample_restarts_both_exit_grace_periods(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            monitor = DesktopMonitor(MonitorConfig(
+                codex_home=root / '.codex', data_dir=root / 'runtime',
+                exit_with_desktop=True, process_exit_grace_seconds=10.0,
+            ))
+            monitor.machine.apply(Signal(SignalKind.TURN_STARTED, session_id='s', turn_id='t', source='test'))
+            closed, unknown = ProcessStatus(False, False), ProcessStatus(None, False)
+            samples = [ProcessStatus(True, True), closed, unknown, closed]
+            with (patch('monitor.get_codex_desktop_process_status', side_effect=samples),
+                  patch('monitor.time.monotonic') as clock):
+                for stamp in (90.0, 100.0, 109.0, 111.0):
+                    clock.return_value = stamp
+                    monitor._check_processes()
+                    self.assertFalse(monitor.exit_requested)
+                    self.assertFalse(monitor.machine.turns[('s', 't')].terminal)
+                self.assertEqual(monitor.process_missing_since, 111.0)
+                self.assertEqual(monitor.desktop_missing_since, 111.0)
+
     def test_starting_monitor_retires_active_turn_after_desktop_was_already_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

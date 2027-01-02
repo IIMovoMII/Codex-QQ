@@ -54,6 +54,9 @@ jobs:
           $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
           ./tools/build_desktop.ps1 -NoBundle
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path -LiteralPath desktop-app/src-tauri/resources/python/python.exe)) { throw 'Missing packaged runtime' }
+          python -X utf8 -m unittest discover -s tests -p test_desktop_package_install.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Push-Location desktop-app/src-tauri
           cargo test --locked --target x86_64-pc-windows-gnu
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

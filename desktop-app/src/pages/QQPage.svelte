@@ -5,7 +5,6 @@
   import { observedTime } from '../app/time';
   import PhoneTest from '../components/PhoneTest.svelte';
   import SectionTabs from '../components/SectionTabs.svelte';
-  import { execute } from '../bridge/client';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import Overlay from '../components/Overlay.svelte';
@@ -27,7 +26,7 @@
   let saving = $state(false);
   const changingRobot = $derived(appId.trim() !== app.snapshot.appId);
   onMount(() => {
-    const clear = () => { secret = ''; replaceSecret = false; if (!saving) editing = false; };
+    const clear = () => { secret = ''; replaceSecret = false; editing = false; };
     window.addEventListener('app-window-hidden', clear);
     return () => window.removeEventListener('app-window-hidden', clear);
   });
@@ -51,22 +50,22 @@
     if (saving) return;
     app.error = '';
     appIdError = '';
-    if (!/^\d{5,24}$/.test(appId.trim())) { appIdError = '请输入有效的机器人 AppID。'; return; }
+    if (!/^\d{5,30}$/.test(appId.trim())) { appIdError = '请输入有效的机器人 AppID。'; return; }
     if ((replaceSecret || changingRobot) && secret.trim().length < 8) { appIdError = '请填写新机器人的 AppSecret，至少需要 8 个字符。'; return; }
     const rebind = changingRobot;
     saving = true;
     try {
-      const result = await execute(changingRobot ? 'begin_rebind' : 'commit_config_change', { appId: appId.trim(), sandbox, replaceSecret, ...(replaceSecret || changingRobot ? { appSecret: secret } : {}) });
-      if (result.status !== 'confirmed') { app.error = result.errorCode === 'different_robot_requires_explicit_rebinding' ? '更换机器人需要重新核验身份。请使用“更换绑定”，现有配置已保留。' : `保存结果尚未确认（${result.operationId}），请先核对。`; return; }
-      if (result.preview) { app.snapshot.appId = appId.trim(); app.snapshot.sandbox = sandbox; app.snapshot.revision++;
-        app.snapshot.receivedByUser = false; app.snapshot.testSubmitted = false; }
-      else if (result.data?.snapshot) app.applySnapshot(result.data.snapshot);
-      if (result.data?.setup) app.setup = result.data.setup;
-      editing = false; secret = ''; replaceSecret = false;
+      const params = { appId: appId.trim(), sandbox, replaceSecret, ...(replaceSecret || rebind ? { appSecret: secret.trim() } : {}) };
+      secret = '';
+      const ok = rebind ? await app.beginRebind(params) : await app.run('commit_config_change', () => {
+        app.snapshot.sandbox = sandbox;
+        app.snapshot.receivedByUser = false;
+        app.snapshot.testSubmitted = false;
+      }, params);
+      if (!ok) return;
+      editing = false; replaceSecret = false;
       if (rebind) { onopen('setup'); return; }
-      app.notify(result.preview ? '设计预览已更新示例配置；没有连接 QQ。' : '机器人配置已保存');
-    } catch {
-      app.error = '本机配置服务当前不可用，保存结果尚未确认。';
+      app.notify(app.preview ? '设计预览已更新示例配置，没有连接 QQ。' : '机器人配置已保存');
     } finally { saving = false; }
   }
   async function copy(text: string) {
@@ -83,6 +82,12 @@
 
   {#if !app.loaded}
     <section class="surface page-section empty-state"><h2>连接信息待核对</h2><p>请先重新检查本机服务。</p></section>
+  {:else if app.snapshot.configurationIssue}
+    <section class="surface page-section empty-state">
+      <h2>原有 QQ 配置待核对</h2>
+      <p>无法确认机器人、项目或接收会话。请检查助手数据目录中的 settings.json 和对应的网关配置，保留原文件。</p>
+      <Button onclick={() => onopen('help', 'diagnostics')}>查看诊断</Button>
+    </section>
   {:else if !app.snapshot.configured}
     <section class="surface page-section empty-state">
       <span class="empty-icon"><Icon name="bot" size={30}/></span>
@@ -90,6 +95,13 @@
       <Button variant="primary" icon="arrow" onclick={() => onopen('setup')}>开始配置</Button>
     </section>
   {:else}
+    {#if app.setup.rebind}
+      <div class="note-banner page-section rebind-actions">
+        <Icon name="info" size={18}/><span>已保留换绑进度。下方显示当前绑定。</span>
+        <Button variant="primary" onclick={() => onopen('setup')}>继续换绑</Button>
+        <Button variant="ghost" loading={app.pending.includes('cancel_pairing')} onclick={() => onconfirm('discard-rebind')}>放弃换绑…</Button>
+      </div>
+    {/if}
     <section class="surface page-section account">
       <div class="bot">
         <span class="bot-mark"><Icon name="bot" size={31}/></span>
@@ -97,7 +109,7 @@
           <div class="row"><h2>QQ 机器人</h2><Pill tone={link.qq.tone}>{link.qq.label}</Pill></div>
           <p class="muted small">{app.snapshot.sandbox ? '平台沙箱' : '正式环境'}　AppID <span class="mono">{app.snapshot.appId || '待核对'}</span></p>
         </div>
-        <Button onclick={openEditor}>编辑配置</Button>
+        {#if !app.setup.rebind}<Button disabled={app.pending.includes('begin_rebind')} onclick={openEditor}>编辑配置</Button>{/if}
       </div>
       <div class="test"><PhoneTest {onconfirm}/></div>
     </section>
@@ -110,7 +122,9 @@
           <div><strong>本人私聊</strong><p class="small muted">OpenID　{app.snapshot.identity || '尚未核实'}</p></div>
           <div class="row">
             {#if app.snapshot.identity}<Button variant="ghost" icon="copy" aria-label="复制脱敏身份" title="复制脱敏身份" onclick={() => void copy(app.snapshot.identity)}/>{/if}
-            <Button onclick={() => onconfirm('rebind')}>更换绑定…</Button>
+            {#if !app.setup.rebind}
+              <Button loading={app.pending.includes('begin_rebind')} onclick={() => onconfirm('rebind')}>更换绑定…</Button>
+            {/if}
           </div>
         </div>
         <div class="access-row">
@@ -137,16 +151,18 @@
         <div class="field"><label for="qq-app-id">机器人 AppID</label><input id="qq-app-id" bind:value={appId} inputmode="numeric" autocomplete="off" aria-invalid={!!appIdError}/>{#if appIdError}<span class="field-error">{appIdError}</span>{:else}<small>用于连接已配置的 QQ 机器人。</small>{/if}</div>
         <div class="settings-row editor-setting"><span class="settings-icon"><Icon name="globe" size={17}/></span><div class="settings-copy"><strong>使用沙箱环境</strong><span>切换后需要重新检查连接。</span></div><Toggle checked={sandbox} label="使用沙箱环境" onchange={(value) => sandbox = value}/></div>
         <div class="credential-line"><div class="settings-icon"><Icon name="lock" size={17}/></div><div><strong>AppSecret</strong><p class="muted small">已配置，不会回填或显示现有密钥。</p></div><button type="button" class="text-button" onclick={() => { replaceSecret = !replaceSecret; secret = ''; }}>{replaceSecret ? '取消更换' : '替换密钥'}</button></div>
-        {#if replaceSecret || changingRobot}<div class="field"><label for="qq-secret">新的 AppSecret</label><input id="qq-secret" type="password" bind:value={secret} autocomplete="new-password"/><small>仅在本机内存和配置事务中短暂使用，不写入页面存储。</small></div>{/if}
-        <div class="note-banner"><Icon name="info" size={18}/><span>{app.preview ? '当前窗口是设计预览；保存只更新示例字段。' : '保存时会短暂重新连接机器人。验证通过后提交，失败则保留原配置；更换机器人请使用“更换绑定”。'}</span></div>
+        {#if replaceSecret || changingRobot}<div class="field"><label for="qq-secret">新的 AppSecret</label><input id="qq-secret" type="password" bind:value={secret} autocomplete="new-password"/><small>密钥只保存在本机配置中，提交后清空输入框。</small></div>{/if}
+        <div class="note-banner"><Icon name="info" size={18}/><span>{app.preview ? '当前窗口是设计预览；保存只更新示例字段。' : '保存时会短暂暂停监听。验证通过后才会更新配置。'}</span></div>
       </form>
-        {#if changingRobot}<div class="note-banner"><Icon name="info" size={18}/><span>将暂时断开旧机器人并连接新机器人。下一步必须明确确认本人 OpenID 后才替换绑定；取消会恢复旧服务。</span></div>{/if}
+        {#if changingRobot}<div class="note-banner"><Icon name="info" size={18}/><span>请在新机器人返回 OpenID 后确认身份。稍后继续或放弃换绑都会保留原绑定。</span></div>{/if}
       {#snippet footer()}<Button variant="secondary" disabled={saving} onclick={closeEditor}>取消</Button><Button variant="primary" loading={saving} onclick={() => void save()}>{changingRobot ? '连接新机器人并重新绑定…' : '验证并保存'}</Button>{/snippet}
     </Overlay>
   {/if}
 </div>
 
 <style>
+  .rebind-actions { display: flex; flex-wrap: wrap; align-items: center; }
+  .rebind-actions > span { flex: 1 1 200px; }
   .account, .access { padding: 0 var(--inset); }
   .bot, .access-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px 14px; padding-block: 18px; }
   .bot-mark { display: grid; width: 54px; height: 54px; place-items: center; background: linear-gradient(150deg,#47d5e5,#0875e7); color: white; border-radius: 18px; box-shadow: var(--shadow-contact); }

@@ -23,6 +23,7 @@ class DesktopServiceTests(unittest.TestCase):
             data=root/'data'
             data.mkdir()
             original=configure.config_text(root, root/'qq', '12345678', 'original-secret', 'owner_12345678')
+            original = original.replace('sandbox = false\n', '').replace('group_allow_from = ""\n', '')
             original += '\n[[projects]]\nname="unrelated"\n[projects.agent]\ntype="test"\n'
             config=data/'cc-connect.toml'
             config.write_text(original, encoding='utf-8')
@@ -33,6 +34,7 @@ class DesktopServiceTests(unittest.TestCase):
             changed=tomllib.loads(config.read_text(encoding='utf-8'))
             self.assertEqual(changed['projects'][1],doc['projects'][1])
             self.assertEqual(changed['projects'][0]['platforms'][0]['options']['allow_from'],'owner_12345678')
+            self.assertTrue(changed['projects'][0]['platforms'][0]['options']['sandbox'])
             self.assertIn(b'replacement-secret',config.read_bytes())
             with self.assertRaisesRegex(ValueError,'intervening_edit'):
                 ConfigTransaction(data).commit([(path,before,after)])
@@ -124,6 +126,22 @@ class DesktopServiceTests(unittest.TestCase):
             self.assertEqual((data / "settings.json").read_bytes(), before)
             service.close()
 
+            from configuration_service import ConfigurationService
+            with patch("setup_process.PairingGateway", Gateway), patch("setup_process.wait_gateway_ready"):
+                change = ConfigurationService(root, data, gateway)
+                change.begin({"appId": "87654321", "appSecret": "other-test-secret"})
+                change.pause()
+                resumed = ConfigurationService(root, data, gateway)
+                resumed.reconcile()
+                self.assertEqual(resumed.state()["appId"], "87654321")
+                self.assertFalse(resumed.state()["ready"])
+                self.assertFalse(resumed.pointer.exists())
+                self.assertEqual((data / "settings.json").read_bytes(), before)
+                resumed.resume({})
+                resumed.complete({"openId": "new_person_1234", "confirmed": True})
+            self.assertEqual(selected(data).settings["session"], "qqbot:new_person_1234")
+            self.assertIsNone(ConfigurationService(root, data, gateway).candidate)
+
     def test_correcting_unbound_credentials_keeps_backup_and_can_resume(self):
         import configure
         with tempfile.TemporaryDirectory() as temporary:
@@ -211,7 +229,31 @@ class DesktopServiceTests(unittest.TestCase):
                 "state": "completed", "created_at": "2026-11-13T01:02:03+00:00",
                 "message": "private body", "session_id": "private-thread",
             }, "sent_at": "2026-11-13T01:02:05+00:00"}))
-            result = notifications(root)
+            cache = {}
+            result = notifications(root, cache=cache)
             self.assertEqual(result["total"], 1)
             self.assertEqual(len(result["deliveries"][0]["timeline"]), 2)
             self.assertNotIn("private", json.dumps(result))
+            self.assertNotIn("private", repr(cache))
+            failed = root / "outbox/failed"
+            failed.mkdir()
+            (sent / "one.json").rename(failed / "one.json")
+            self.assertEqual(notifications(root, cache=cache)["deliveries"][0]["state"], "failed")
+
+    def test_review_counts_and_filters_include_older_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder, minute, state in [('sent', 3, 'completed'), ('failed', 2, 'completed'), ('held', 1, 'error')]:
+                directory = root / "outbox" / folder
+                directory.mkdir(parents=True)
+                (directory / f"{minute}.json").write_text(json.dumps({
+                    "created_at": f"2026-11-13T01:0{minute}:00Z", "state": state}))
+            cache = {}
+            first = notifications(root, limit=1, cache=cache)
+            self.assertEqual(first["deliveries"][0]["state"], "sent")
+            self.assertEqual(first["counts"]["review"], 2)
+            review = notifications(root, category="review", event="complete", limit=1, cache=cache)
+            self.assertEqual((review["counts"]["all"], review["total"]), (2, 1))
+            self.assertEqual(review["deliveries"][0]["state"], "failed")
+            older = notifications(root, category="review", offset=1, limit=1, cache=cache)
+            self.assertEqual(older["deliveries"][0]["holdReason"], "missing_binding")

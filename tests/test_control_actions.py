@@ -15,7 +15,6 @@ from test_desktop_control import FakePipe, THREAD, TURN
 from control_actions import describe_request, normalize_saved_queue, request_payload, request_reference, signature
 from control_backend import NativeBackend
 from control_store import ControlStore
-from control_commands import ActionCommands
 from desktop_control import DesktopControlError
 
 
@@ -121,6 +120,32 @@ class ActionRouterTests(unittest.TestCase):
         self.send('1', quote=detail)
         self.assertEqual(len(self.backend.responded), 1)
 
+    def test_choice_requires_a_decimal_number_when_input_looks_numeric(self):
+        card = self.send('/use ' + THREAD_A)
+        detail = self.send('1', quote=self.send('待办', quote=card))
+        self.assertIn('序号', self.send('²', quote=detail))
+        self.assertEqual(self.backend.responded, [])
+        self.assertIn('受理', self.send('１', quote=detail))
+        self.assertEqual(len(self.backend.responded), 1)
+
+    def test_completed_action_wins_over_a_later_empty_request_list(self):
+        card = self.send('/use ' + THREAD_A)
+        detail = self.send('1', quote=self.send('待办', quote=card))
+        first = self.send('1', quote=detail)
+        self.backend.requests = []
+        self.assertEqual(self.send('1', quote=detail), first)
+        self.assertEqual(len(self.backend.responded), 1)
+
+    def test_action_receipt_write_failure_does_not_erase_result_or_repeat_action(self):
+        selected = self.send('1', quote=self.send('队列', quote=self.send('/use ' + THREAD_A)))
+        with patch.object(self.store, 'finish_operation', side_effect=sqlite3.OperationalError('locked')):
+            first = self.send('删除', quote=selected, message_id='del')
+        self.assertIn('已移除', first)
+        self.assertIn('未能保存', first)
+        self.assertEqual(self.send('删除', quote=selected, message_id='del'), first)
+        self.send('删除', quote=selected)
+        self.assertEqual(len(self.backend.removed), 1)
+
     def test_queue_selection_converts_or_deletes_exact_id_without_confirmation(self):
         card = self.send('/use ' + THREAD_A)
         listing = self.send('队列', quote=card)
@@ -202,6 +227,42 @@ class ActionRouterTests(unittest.TestCase):
         self.assertIn('已先删除', self.send('引导', quote=selected))
         self.assertEqual(self.backend.preflight_guide_saved_queue_item.call_count, 2)
         self.assertEqual(len(self.backend.queue_guides), 1)
+
+    def test_guide_requires_confirmed_preflight_and_preserves_prior_outcome(self):
+        card = self.send('/use ' + THREAD_A)
+        for state in ('rejected', 'unknown', 'unsupported'):
+            with self.subTest(state=state):
+                selected = self.send('1', quote=self.send('队列', quote=card))
+                self.backend.preflight_guide_saved_queue_item = Mock(
+                    return_value={'state': state, 'reply': '未通过预检。'})
+                first = self.send('引导', quote=selected)
+                self.assertEqual(self.backend.queue_guides, [])
+                self.assertEqual(self.backend.removed, [])
+                self.backend.preflight_guide_saved_queue_item.return_value = {
+                    'state': 'confirmed', 'reply': '可以引导。'}
+                self.assertEqual(self.send('引导', quote=selected), first)
+                self.backend.preflight_guide_saved_queue_item.assert_called_once()
+                self.assertEqual(self.backend.queue_guides, [])
+
+    def test_guide_duplicate_does_not_return_a_new_preflight_rejection(self):
+        selected = self.send('1', quote=self.send('队列', quote=self.send('/use ' + THREAD_A)))
+        self.backend.preflight_guide_saved_queue_item = Mock(side_effect=[
+            {'state': 'confirmed', 'reply': '可以引导。'},
+            {'state': 'rejected', 'reply': '不在队列中。', 'retryable': True},
+        ])
+        guided = self.send('引导', quote=selected)
+        self.assertIn('已先删除', guided)
+        self.assertEqual(self.send('引导', quote=selected), guided)
+        self.backend.preflight_guide_saved_queue_item.assert_called_once()
+        self.assertEqual(len(self.backend.queue_guides), 1)
+
+    def test_permission_confirmation_without_flow_id_never_writes(self):
+        from control_context import build_card
+        confirm = build_card(self.store, 'test|qqbot:user|user', 'permission_confirm', {
+            'thread_id': THREAD_A, 'connection': 'same-process', 'baseline': {},
+            'choice': {'name': '完全访问', 'changes': {}}}, '旧卡片')
+        self.assertIn('操作编号', self.send('确认 完全访问', quote=confirm))
+        self.assertEqual(self.backend.permission_updates, [])
 
     def test_permission_cancel_after_success_reports_applied_state(self):
         card = self.send('/use ' + THREAD_A)

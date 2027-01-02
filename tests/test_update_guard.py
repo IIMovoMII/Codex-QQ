@@ -89,6 +89,11 @@ class UpdateGuardTests(unittest.TestCase):
         self.journal.has_unresolved.side_effect = [False, True]
         self.assertEqual(self.check()['reason'], 'operation_pending')
 
+    def test_unreadable_outbox_is_not_an_empty_queue(self):
+        self.process.return_value.desktop_alive = False
+        with patch('update_guard.os.scandir', side_effect=PermissionError):
+            self.assertEqual(self.check(), {'allowed': False, 'reason': 'delivery_unknown'})
+
     def test_legacy_pipe_and_pending_delivery(self):
         self.backend.app_tools_connection = None
         self.backend._message_route.return_value = 'started'

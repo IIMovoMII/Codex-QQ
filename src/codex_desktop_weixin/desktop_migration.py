@@ -29,13 +29,13 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_inputs(data_dir: Path, gateway: Path, python: Path, backend: Path) -> dict[str, Any] | None:
+def _read_inputs(data_dir: Path, gateway: Path, python: Path, backend: Path, *, current=None) -> dict[str, Any] | None:
     settings_path = data_dir / "settings.json"
     if not settings_path.is_file():
         return None
     try:
-        settings_bytes = settings_path.read_bytes()
-        settings = json.loads(settings_bytes.decode("utf-8-sig"))
+        settings_bytes = current.settings_bytes if current else settings_path.read_bytes()
+        settings = current.settings if current else json.loads(settings_bytes.decode("utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         raise MigrationError("settings_invalid") from None
     if not isinstance(settings, dict) or settings.get("mode") != "cc-connect":
@@ -45,9 +45,9 @@ def _read_inputs(data_dir: Path, gateway: Path, python: Path, backend: Path) -> 
         raise MigrationError("config_path_invalid")
     config_path = Path(config_value)
     try:
-        config_bytes = config_path.read_bytes()
+        config_bytes = current.config_bytes if current else config_path.read_bytes()
         config_text = config_bytes.decode("utf-8-sig")
-        document = tomllib.loads(config_text)
+        document = current.document if current else tomllib.loads(config_text)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         raise MigrationError("gateway_config_invalid") from None
     if not gateway.is_file() or not python.is_file() or not backend.is_dir():
@@ -166,8 +166,9 @@ def _project_assignments(text: str, project_name: str, updates: dict[str, str]) 
     return "".join(output)
 
 
-def migration_required(data_dir: Path, gateway: Path, python: Path, backend: Path) -> bool:
-    return _read_inputs(data_dir.resolve(), gateway.resolve(), python.resolve(), backend.resolve()) is not None
+def migration_required(data_dir: Path, gateway: Path, python: Path, backend: Path, *, current=None) -> bool:
+    return _read_inputs(data_dir.resolve(), gateway.resolve(), python.resolve(), backend.resolve(),
+                        current=current) is not None
 
 
 def legacy_launcher_path(data_dir: Path) -> Path | None:

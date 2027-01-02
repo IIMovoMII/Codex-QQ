@@ -133,7 +133,7 @@ class NativeToolTests(unittest.TestCase):
     def test_connection_status_distinguishes_current_app_tools_from_control_ipc(self):
         self.native.endpoint = CURRENT_ENDPOINT
         identity = ('desktop-one', 1.0, 'trusted-app')
-        with (patch('desktop_status.codex_desktop_root_pids', return_value={123}),
+        with (patch('desktop_status.confirmed_desktop_roots', return_value={123}),
               patch('desktop_status.desktop_identities', return_value=[identity]),
               patch('desktop_status.WindowsDesktopPipe', side_effect=FileNotFoundError),
               patch('desktop_status.supports_queue_command', return_value=False) as queue_supported):
@@ -152,7 +152,7 @@ class NativeToolTests(unittest.TestCase):
 
     def test_connection_status_reports_ready_for_verified_control_ipc(self):
         identity = ('desktop-one', 1.0, 'trusted-app')
-        with (patch('desktop_status.codex_desktop_root_pids', return_value={123}),
+        with (patch('desktop_status.confirmed_desktop_roots', return_value={123}),
               patch('desktop_status.desktop_identities', return_value=[identity]),
               patch('desktop_status.WindowsDesktopPipe'),
               patch('desktop_status.supports_queue_command', return_value=False),

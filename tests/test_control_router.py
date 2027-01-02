@@ -1,17 +1,19 @@
 from __future__ import annotations
 
-import json
 import os
 import sqlite3
 import sys
 import tempfile
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "codex_desktop_weixin"))
 from control_router import ControlRouter
+from control_context import CommandContext, build_card
 from control_store import ControlStore
 from control_catalog import LocalCatalog
 from desktop_control import DesktopControlError
@@ -115,12 +117,36 @@ class ControlRouterTests(unittest.TestCase):
             lambda t, text: ControlRouterTests.fake_queue(self, t, text))
         self.index = 0
 
-    def test_orphan_gateway_rejects_before_claiming_or_probing_when_app_is_closed(self):
-        self.controller.availability_check = lambda: False
-        with patch.object(self.backend, 'probe') as probe:
-            self.assertIn('助手未就绪或已退出', self.send('继续'))
-            probe.assert_not_called()
+    def test_orphan_gateway_remembers_rejection_without_probing_closed_app(self):
+        card = self.send('/use ' + THREAD_A)
+        for ident, check in [('stopped', False), ('unreadable', OSError('state unreadable'))]:
+            request = self.request('继续', quote=card, message_id=ident)
+            with self.subTest(ident=ident):
+                with (patch.object(self.controller, 'availability_check', side_effect=[check]),
+                      patch.object(self.backend, 'probe') as probe):
+                    first = self.controller.handle(request)
+                    self.assertIn('作废', first)
+                    probe.assert_not_called()
+                reopened = ControlRouter(self.store, self.controller.catalog, self.backend,
+                                         self.fake_queue, availability_check=lambda: True)
+                self.assertEqual(reopened.handle(request), first)
+                self.assertEqual(self.receipt(ident), ('rejected', first))
         self.assertEqual(self.calls, [])
+        self.assertIn('已提交', self.send('继续', quote=card, message_id='ready-again'))
+        self.assertEqual(self.calls, [(THREAD_A, '继续')])
+
+    def test_previous_receipt_survives_shutdown_and_untrusted_input_cannot_claim_it(self):
+        card = self.send('/use ' + THREAD_A)
+        task = self.request('继续', quote=card, message_id='delivered')
+        invalid = self.request('继续', quote=card, message_id='delivered')
+        invalid['_meta']['cc_connect']['session_key'] = 'other'
+        with patch.object(self.controller, 'availability_check', return_value=False):
+            self.assertIn('可信', self.controller.handle(invalid))
+        receipt = self.controller.handle(task)
+        self.assertIn('已提交', receipt)
+        with patch.object(self.controller, 'availability_check', return_value=False):
+            self.assertEqual(self.controller.handle(task), receipt)
+        self.assertEqual(self.calls, [(THREAD_A, '继续')])
 
     def request(self, text, quote="", message_id=None, timestamp=None):
         self.index += 1
@@ -128,6 +154,141 @@ class ControlRouterTests(unittest.TestCase):
 
     def send(self, text, **kwargs):
         return self.controller.handle(self.request(text, **kwargs))
+
+    def receipt(self, ident):
+        with self.store.connect() as db:
+            row = db.execute('SELECT state, reply FROM receipts WHERE scope=? AND message_id=?',
+                             ('test|qqbot:user|user', ident)).fetchone()
+        self.assertIsNotNone(row)
+        return tuple(row)
+
+    def test_disconnect_bookkeeping_failure_never_abandons_the_receipt(self):
+        card = self.send('/use ' + THREAD_A)
+        for before in (True, False):
+            ident = 'probe-failed' if before else 'call-failed'
+            with (self.subTest(before=before),
+                  patch.object(self.store, 'offline', side_effect=sqlite3.OperationalError('locked')),
+                  patch.object(self.backend, 'probe' if before else 'submit_message',
+                               side_effect=OSError('offline')) as attempt):
+                request = self.request('继续', quote=card, message_id=ident)
+                first = self.controller.handle(request)
+                self.assertIn('连接状态', first)
+                self.assertEqual(self.receipt(ident), ('rejected' if before else 'unknown', first))
+                self.assertEqual(self.controller.handle(request), first)
+                attempt.assert_called_once()
+        self.assertEqual(self.calls, [])
+
+    def test_post_submit_read_failure_keeps_matching_ack_and_never_resubmits(self):
+        card = self.send('/use ' + THREAD_B)
+        request = self.request('任务乙', quote=card, message_id='submitted')
+        with patch.object(self.backend, 'submission_status',
+                          side_effect=DesktopControlError('native-thread-target-unverified')):
+            first = self.controller.handle(request)
+        self.assertIn('00000000-0000-4000-8000-000000000009', first)
+        self.assertIn('未确认', first)
+        self.assertIn('不会重发', first)
+        self.assertNotIn('未执行', first)
+        self.assertEqual(self.receipt('submitted'), ('unknown', first))
+        self.assertEqual(self.controller.handle(request), first)
+        self.assertEqual(self.calls, [(THREAD_B, '任务乙')])
+        self.assertIn('队列', self.send('状态', quote=first))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_malformed_result_cannot_be_persisted_as_success_or_trigger_retry(self):
+        card = self.send('/use ' + THREAD_A)
+        for i, result in enumerate((
+            {'state': 'unexpected', 'reply': '已暂停'},
+            {'state': 'confirmed', 'reply': '   '},
+            {'state': 'confirmed', 'reply': 'broken\ud800'},
+            {'state': 'confirmed', 'reply': None},
+        )):
+            ident = f'bad-{i}'
+            with self.subTest(i=i), patch.object(self.backend, 'pause', return_value=result) as attempt:
+                req = self.request('暂停', quote=card, message_id=ident)
+                reply = self.controller.handle(req)
+                self.assertNotIn('已暂停', reply)
+                self.assertTrue(reply.strip())
+                reply.encode('utf8')
+                self.assertEqual(self.receipt(ident), ('unknown', reply))
+                self.assertEqual(self.controller.handle(req), reply)
+                attempt.assert_called_once()
+        self.assertEqual(self.calls, [])
+
+    def test_invalid_numeric_selection_is_rejected_without_calling_desktop(self):
+        listing = self.send('对话')
+        for i, (text, quote) in enumerate((('²', listing), ('对话 ²', ''))):
+            ident = 'invalid-number-' + str(i)
+            reply = self.send(text, quote=quote, message_id=ident)
+            self.assertEqual(self.receipt(ident), ('rejected', reply))
+            self.assertNotIn('可能已到达', reply)
+        self.assertEqual(self.calls, [])
+
+    def test_keyword_only_connection_is_forwarded_once(self):
+        card = self.send('/use ' + THREAD_A)
+        seen = []
+        def pause(thread_id, *, connection):
+            seen.append((thread_id, connection))
+            return {'state': 'confirmed', 'reply': '已暂停'}
+        with patch.object(self.backend, 'pause', pause):
+            req = self.request('暂停', quote=card)
+            for _ in range(2):
+                self.assertEqual(self.controller.handle(req), '已暂停')
+        self.assertEqual(seen, [(THREAD_A, 'same-process')])
+
+    def test_event_identity_and_time_must_be_encodable_and_finite(self):
+        for name, value in [('sent_at_ms', 10 ** 400), ('message_id', '\ud800'),
+                            ('user_id', '\udfff'), ('connection_ready_at_ms', True)]:
+            req = self.request('对话')
+            req['_meta']['cc_connect'][name] = value
+            with self.subTest(name=name), patch.object(self.backend, 'probe') as probe:
+                self.assertIn('未执行', self.controller.handle(req))
+                probe.assert_not_called()
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM receipts').fetchone()[0], 0)
+
+    def test_native_target_mismatch_finishes_receipt_and_never_dispatches(self):
+        from control_backend import NativeBackend
+        from native_app_tools import NativeAppTools
+        connection = ('verified-current', 1.0, 'desktop-image')
+        tools = NativeAppTools(hint_path=Path(self.tmp.name) / 'hint.json')
+        tools.discover = Mock(return_value=(connection, {'read_thread', 'navigate_to_codex_page'}))
+        self.controller.backend = NativeBackend(pipe_factory=Mock(side_effect=FileNotFoundError), app_tools=tools)
+        card = build_card(self.store, 'test|qqbot:user|user', 'thread', {'thread_id': THREAD_B}, '乙')
+
+        def answer(ident):
+            return {'state': 'confirmed', 'data': {'thread': {
+                'id': ident, 'kind': 'codex', 'hostId': 'local', 'status': {'type': 'idle'}}, 'turns': []}}
+
+        with (patch('native_app_tools.desktop_identities', return_value=[connection]),
+              patch('control_contract.supports_queue_command', return_value=True)):
+            for text, replies in [('新建对话', [answer(THREAD_A)]),
+                                  ('检查界面', [answer(THREAD_B), answer(THREAD_A)])]:
+                tools.call = Mock(side_effect=replies)
+                request = self.request(text, quote=card)
+                result = self.controller.handle(request)
+                self.assertIn('无法核对', result)
+                self.assertEqual(self.controller.handle(request), result)
+                self.assertEqual(tools.call.call_count, len(replies))
+                self.assertTrue(all(c.args[0] == 'read_thread' for c in tools.call.call_args_list))
+                self.assertEqual(self.calls, [])
+            with self.store.connect() as db:
+                self.assertEqual([row[0] for row in db.execute('SELECT state FROM receipts')],
+                                 ['rejected', 'rejected'])
+
+    def test_reissued_thread_reference_survives_eviction_in_its_scope(self):
+        def card(ident):
+            return self.store.reference('test', 'thread', {'thread_id': ident})
+
+        with patch.object(self.store, 'MAX_THREAD_REFS_PER_SCOPE', 2), \
+                patch('control_store.time.time', side_effect=[10, 20, 30, 40]):
+            original = card(THREAD_A)
+            oldest = card(THREAD_B)
+            self.assertEqual(card(THREAD_A), original)
+            latest = card('third')
+        self.assertIsNotNone(self.store.get_reference('test', original))
+        self.assertIsNone(self.store.get_reference('test', oldest))
+        self.assertIsNotNone(self.store.get_reference('test', latest))
+        self.assertIsNone(self.store.get_reference('other', original))
 
     def test_title_selection_uses_project_and_fixed_snapshot(self):
         listing = self.send("对话")
@@ -153,7 +314,7 @@ class ControlRouterTests(unittest.TestCase):
         self.controller.backend = backend
         self.controller.queue_func = Mock(return_value=(
             True, f"Queued message 00000000-0000-4000-8000-000000000009 for thread {THREAD_B}."))
-        original = self.controller._card("test|qqbot:user|user", "thread",
+        original = build_card(self.store, "test|qqbot:user|user", "thread",
                                          {"thread_id": THREAD_B}, "选择同名对话乙")
         with (patch('native_app_tools.desktop_identities', return_value=[connection]),
               patch('control_contract.supports_queue_command', return_value=True),
@@ -252,7 +413,8 @@ class ControlRouterTests(unittest.TestCase):
         self.assertEqual(self.calls, [(THREAD_A, "继续")])
 
     def test_all_thread_operations_require_a_quote_even_with_legacy_selection(self):
-        self.store.select("test|qqbot:user|user", THREAD_A)
+        with self.store.connect() as db:
+            db.execute("INSERT INTO selections VALUES(?,?)", ("test|qqbot:user|user", THREAD_A))
         self.send("/use " + THREAD_B)
         with patch.object(self.backend, "read_settings") as read, patch.object(self.backend, "pause") as pause:
             for text in ("设置", "/current", "正文", "继续", "/continue", "暂停", "/pause", "发送 正文", "引导 正文", "队列", "模型", "思考档位", "权限", "改名 新名字", "压缩上下文", "分支"):
@@ -359,8 +521,8 @@ class ControlRouterTests(unittest.TestCase):
             def read_settings(self, thread_id, expected_connection=None):
                 observed.append((thread_id, expected_connection))
                 return {}
-        router = ControlRouter(self.store, FakeCatalog(), ExpectedConnectionBackend(), lambda *_: (True, ''))
-        self.assertEqual(router._backend_call('read_settings', THREAD_A, connection='generation-a'), {})
+        ctx = CommandContext('test', 'generation-a', self.store, FakeCatalog(), ExpectedConnectionBackend())
+        self.assertEqual(ctx.call('read_settings', THREAD_A), {})
         self.assertEqual(observed, [(THREAD_A, 'generation-a')])
 
     def test_bridge_restart_for_one_qq_session_does_not_invalidate_another(self):
@@ -561,23 +723,26 @@ class ControlRouterTests(unittest.TestCase):
             self.assertIn("回读确认", reply)
             self.assertEqual(self.backend.settings['model'], f'model-{int(number)-1}')
 
-    def test_reference_survives_new_store_instance_and_legacy_forget(self):
-        route = Path(self.tmp.name) / "legacy.json"
-        route.write_text(json.dumps({"qqbot:user": THREAD_A}), encoding="utf-8")
-        store = ControlStore(Path(self.tmp.name) / "migrated.sqlite", legacy_routes=route)
-        self.assertEqual(store.selection("scope", "qqbot:user"), THREAD_A)
-        store.select("scope", None)
-        reloaded = ControlStore(store.path, legacy_routes=route)
-        self.assertIsNone(reloaded.selection("scope", "qqbot:user"))
-        token = store.reference("scope", "thread", {"thread_id": THREAD_B})
-        self.assertEqual(reloaded.get_reference("scope", token)["data"]["thread_id"], THREAD_B)
-
-    def test_two_store_instances_do_not_overwrite_other_users(self):
-        second = ControlStore(self.store.path)
-        self.store.select("one", THREAD_A)
-        second.select("two", THREAD_B)
-        self.assertEqual(second.selection("one"), THREAD_A)
-        self.assertEqual(self.store.selection("two"), THREAD_B)
+    def test_restart_ignores_obsolete_routes_and_preserves_scoped_cards(self):
+        root = Path(self.tmp.name)
+        route = root / "qq-desktop-routes.json"
+        route.write_bytes(b"{")
+        scope = "test|qqbot:user|user"
+        store = ControlStore(root / "control-state.sqlite")
+        with store.connect() as db:
+            db.executemany("INSERT INTO selections VALUES(?,?)", [(scope, THREAD_A), ("other", THREAD_B)])
+        card = ControlRouter(store, self.controller.catalog, self.backend, self.fake_queue).handle(self.request("/use " + THREAD_B))
+        with patch.dict(os.environ, {"CC_DATA_DIR": str(root), "CODEX_HOME": str(root)}):
+            router = ControlRouter.runtime(self.fake_queue)
+        router.availability_check = lambda: True
+        router.backend, router.catalog = self.backend, self.controller.catalog
+        self.assertIn("没有引用目标对话", router.handle(self.request("继续")))
+        self.assertIn("已清除", router.handle(self.request("/forget")))
+        self.assertIn("已提交", router.handle(self.request("继续", quote=card)))
+        self.assertEqual(self.calls, [(THREAD_B, "继续")])
+        self.assertEqual(route.read_bytes(), b"{")
+        with store.connect() as db:
+            self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM selections")], [("other", THREAD_B)])
 
     def test_post_write_card_failure_is_unknown_not_offline_rejection(self):
         card = self.send('/use ' + THREAD_A)
@@ -586,6 +751,33 @@ class ControlRouterTests(unittest.TestCase):
         self.assertIn('原生请求可能已到达', reply)
         self.assertEqual(len(self.backend.updates), 1)
 
+    def test_duplicate_across_router_instances_during_and_after_submission(self):
+        card = self.send('/use ' + THREAD_A)
+        req = self.request('并发正文', quote=card, message_id='concurrent')
+        other = ControlRouter(ControlStore(Path(self.tmp.name) / 'control.sqlite'), FakeCatalog(),
+                              FakeBackend(), self.controller.queue_func)
+        entered, release = threading.Event(), threading.Event()
+        def slow_queue(thread_id, text):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError('test-timeout')
+            return self.fake_queue(thread_id, text)
+
+        self.controller.queue_func = slow_queue
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(self.controller.handle, req)
+            try:
+                self.assertTrue(entered.wait(5))
+                with patch.object(other.backend, 'probe') as probe:
+                    reply = other.handle(req)
+                    probe.assert_not_called()
+                    self.assertIn('没有再次分派', reply)
+            finally:
+                release.set()
+            first = task.result(timeout=10)
+        self.assertEqual(other.handle(req), first)
+        self.assertEqual(self.calls, [(THREAD_A, '并发正文')])
+
     def test_state_store_failure_never_replays_native_operation(self):
         card = self.send('/use ' + THREAD_A)
         with patch.object(self.store, 'begin', side_effect=sqlite3.OperationalError('locked')):
@@ -593,7 +785,13 @@ class ControlRouterTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         with patch.object(self.store, 'finish', side_effect=sqlite3.OperationalError('locked')):
             self.assertIn('未能保存', self.send('继续', quote=card, message_id='claimed'))
-        self.send('继续', quote=card, message_id='claimed')
+        reopened = ControlRouter(ControlStore(Path(self.tmp.name) / 'control.sqlite'),
+                                 FakeCatalog(), FakeBackend(), self.controller.queue_func)
+        with patch.object(reopened.backend, 'probe') as probe:
+            reply = reopened.handle(self.request('继续', quote=card, message_id='claimed'))
+            self.assertIn('中断', reply)
+            self.assertIn('没有再次分派', reply)
+            probe.assert_not_called()
         self.assertEqual(len(self.calls), 1)
 
 

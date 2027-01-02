@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { app } from '../app/state.svelte';
-  import { execute, readSetup } from '../bridge/client';
+  import { execute, runtimeStopMessage, readSetup } from '../bridge/client';
   import type { Command, SetupState } from '../bridge/contracts';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
@@ -10,7 +11,7 @@
   import PhoneTest from '../components/PhoneTest.svelte';
   let { onconfirm, onopen }: { onconfirm: (kind: string) => void; onopen: (page: 'overview' | 'help') => void } = $props();
   function initialStep() {
-    if (app.preview) return 0;
+    if (app.preview && !app.setup.rebind) return 0;
     if (app.setup.phase === 'configured' && app.setup.step < 8 && app.snapshot.runtime !== 'ready') return 5;
     return Math.min(app.setup.step, 7);
   }
@@ -38,8 +39,9 @@
     });
     return () => cancelAnimationFrame(frame);
   });
-  const groups = ['准备', '机器人', '连接', '绑定', '完成'];
-  const currentGroup = $derived(step === 0 ? 0 : step === 1 ? 1 : step <= 3 ? 2 : step === 4 ? 3 : 4);
+  const target = $derived(app.setup.appId ? 'AppID ' + app.setup.appId + (app.setup.sandbox ? ' · 沙箱' : ' · 正式环境') : '');
+  const groups = $derived(app.setup.rebind ? ['连接机器人', '确认身份'] : ['准备', '机器人', '连接', '绑定', '完成']);
+  const currentGroup = $derived(app.setup.rebind ? Number(step === 4) : step === 0 ? 0 : step === 1 ? 1 : step <= 3 ? 2 : step === 4 ? 3 : 4);
   const labels = ['检查并准备', '我已准备好', '保存并连接', '重新连接', '确认绑定', '启动助手', '安装提醒钩子', '进入概览'];
 
   function applyStep(setup: SetupState) {
@@ -83,14 +85,22 @@
   });
 
   async function perform(command: Command, params: Record<string, unknown> = {}) {
-    if (busy) return false;
-    busy = true; error = '';
+    if (busy || app.pending.includes('cancel_pairing') || app.pending.includes('pause_pairing')) return false;
+    busy = true; error = ''; app.error = '';
     try {
       const result = await execute(command, params);
       if (result.status !== 'confirmed') {
-        if (result.errorCode === 'setup_step_failed_check_diagnostics' &&
+        const stopMessage = runtimeStopMessage(result.errorCode);
+        if (result.errorCode === 'listener_restore_failed') {
+          await app.checkBindingAfterStop();
+        } else if (stopMessage) {
+          error = stopMessage;
+        } else if (result.errorCode === 'setup_step_failed_check_diagnostics' &&
             (command === 'begin_pairing' || command === 'complete_binding')) {
           error = pairingFailure(await readSetup());
+        } else if (result.errorCode === 'rebind_config_changed_preserved') {
+          applyStep(await readSetup());
+          error = '原配置已变化，换绑未提交。请放弃本次换绑，核对当前配置后重新开始。';
         } else if (result.errorCode === 'formal_qq_connection_pending') {
           retryRuntime = true;
           error = '正式 QQ 连接超时，绑定已保留。请检查网络后重启助手和 QQ 网关。';
@@ -126,14 +136,26 @@
       secret = ''; revealSecret = false;
       step = 3;
       const ok = await perform('begin_pairing', params);
-      if (ok && app.preview) step = 4;
+      if (ok && app.preview) {
+        if (app.setup.rebind) app.setup = { ...app.setup, step: 4, ready: true, appId: params.appId || app.setup.appId };
+        step = 4;
+      }
     } else if (step === 4) {
       if (!/^[A-Za-z0-9_-]{8,128}$/.test(openId.trim()) || /^\d+$/.test(openId.trim()) || !permission) {
         error = '请填机器人返回的 OpenID（不是 QQ 号），并确认本人授权。'; return;
       }
       if (await perform('complete_binding', { openId: openId.trim(), confirmed: permission })) {
         openId = '';
-        if (app.preview) {
+        if (app.preview && app.setup.rebind) {
+          app.snapshot.appId = app.setup.appId || app.snapshot.appId;
+          app.snapshot.sandbox = app.setup.sandbox ?? app.snapshot.sandbox;
+          app.snapshot.identity = '•••• 示例';
+          app.snapshot.groupsEnabled = false;
+          app.snapshot.testSubmitted = false;
+          app.snapshot.receivedByUser = false;
+          app.setup = { phase: 'configured', step: 8, ready: false };
+          onopen('overview');
+        } else if (app.preview) {
           app.snapshot.configured = true;
           app.snapshot.appId = appId.trim();
           app.snapshot.runtime = 'stopped';
@@ -143,7 +165,10 @@
           app.snapshot.receivedByUser = false;
           step = 5;
         }
-        else if (app.setup.step === 8) onopen('overview');
+        else if (app.setup.step === 8) {
+          onopen('overview');
+          app.notify('已更换 QQ 绑定，请在连接与授权中验证手机收信。');
+        }
       }
     } else if (step === 5) {
       if (await perform(retryRuntime ? 'restart_runtime' : 'start_runtime')) {
@@ -168,17 +193,30 @@
   }
   async function later() {
     if (busy) return;
-    secret = ''; openId = '';
-    if (await perform('cancel_pairing')) onopen('overview');
+    clearFields();
+    busy = true;
+    await app.leaveSetup();
+    busy = false;
+    if (app.error) error = app.error;
   }
   async function skipHooks() {
     if (app.preview) { app.snapshot.hooks = 'missing'; step = 7; }
     else await perform('advance_setup', { step: 7 });
   }
   function back() { if (!busy && step <= 2 && step > 0) { step--; error = ''; } }
-  async function editCredentials() {
+  onMount(() => {
+    window.addEventListener('app-window-hidden', clearFields);
+    return () => window.removeEventListener('app-window-hidden', clearFields);
+  });
+  function clearFields() {
     secret = ''; openId = ''; revealSecret = false; permission = false;
-    if (app.preview) step = 2;
+  }
+  async function editCredentials() {
+    clearFields();
+    if (app.preview) {
+      if (app.setup.rebind) app.setup = { phase: 'new', step: 2, ready: false, rebind: true };
+      step = 2;
+    }
     else await perform('edit_pairing');
   }
   async function copy() {
@@ -188,10 +226,10 @@
 </script>
 
 <div class="page setup-page">
-  <PageHeader title={app.setup.rebind ? '更换 QQ 绑定' : '首次配置'} subtitle="配置进度保存在本机，可稍后继续。">
+  <PageHeader title={app.setup.rebind ? '更换 QQ 绑定' : '首次配置'} subtitle={app.setup.rebind ? '确认新身份后才会更换绑定。稍后继续将恢复原来的监听状态。' : '配置进度保存在本机，可稍后继续。'}>
     <Button variant="ghost" icon="close" disabled={busy} aria-label="稍后继续" onclick={() => void later()}></Button>
   </PageHeader>
-  <ol class="progress-steps" aria-label="配置进度">
+  <ol class="progress-steps" class:rebind={app.setup.rebind} aria-label="配置进度">
     {#each groups as group, i}
       <li class="step" class:current={i === currentGroup} class:done={i < currentGroup} aria-current={i === currentGroup ? 'step' : undefined}>
         <span class="step-count">{#if i < currentGroup}<Icon name="check" size={14}/>{:else}{i + 1}{/if}</span>{group}
@@ -227,16 +265,19 @@
         <label class="checkbox-row"><input type="checkbox" bind:checked={sandbox}/><span>使用沙箱环境</span></label>
         <small>AppID 不是普通 QQ 号。密钥提交后清除页面字段；已有有效配置不会被覆盖。</small>
       </div>
+    {:else if step === 3 && app.setup.rebind && app.setup.phase === 'recover'}
+      <h2 class="setup-title">换绑进度待核对</h2>
+      <p class="setup-subtitle">请先核对当前身份。如需重新绑定，请放弃本次进度后再开始。</p>
     {:else if step === 3}
       <h2 class="setup-title">{busy ? '正在连接 QQ' : '继续 QQ 连接'}</h2>
-      <p class="setup-subtitle">等待本次连接完成认证。旧日志和本地 API 均不能代替 QQ 就绪。</p>
+      <p class="setup-subtitle">{target || '等待本次连接完成认证。'}{app.setup.rebind ? '　重新连接时将暂停原监听。' : ''}</p>
       <div class="surface phase-list"><div class="phase-row"><Icon name={busy ? 'loader' : 'link'} class={busy ? 'spin' : ''}/><span>{busy ? '认证连接，等待本次 QQ READY（最多 45 秒）' : '已保存的配置可以继续连接，无需再次填写密钥'}</span><Pill tone="warning">待核对</Pill></div></div>
       <Button variant="ghost" disabled={busy} onclick={() => void editCredentials()}>返回修改凭据</Button>
     {:else if step === 4}
-      <h2 class="setup-title">绑定你的 QQ</h2><p class="setup-subtitle">只允许你指定的 QQ 身份控制这台电脑。</p>
+      <h2 class="setup-title">绑定你的 QQ</h2><p class="setup-subtitle">{app.setup.rebind ? '确认后仅授权这个 QQ 身份，原群聊授权将关闭。' : '只允许你指定的 QQ 身份控制这台电脑。'}</p>
       <div class="surface binding-status">
         <span class="status-dot {pairingUnverified ? 'warning' : 'success'}"></span>
-        <span>{pairingUnverified ? '暂时无法核对 QQ 连接，正在重新检查' : '本次 QQ 连接已就绪'}</span>
+        <span>{target ? target + '　' : ''}{pairingUnverified ? '暂时无法核对 QQ 连接，正在重新检查' : '本次 QQ 连接已就绪'}</span>
         <button class="text-button" disabled={busy} onclick={() => void editCredentials()}>返回修改凭据</button>
       </div>
       <section class="surface bind-card"><span class="bind-number">1</span><div><h3>用自己的 QQ 私聊机器人</h3><p>发送下面的指令，获取你的身份标识。</p><div class="command-field"><strong>绑定</strong><Button variant="ghost" icon="copy" onclick={() => void copy()}>复制指令</Button></div></div></section>
@@ -264,17 +305,20 @@
     {/if}
   </div>
   <footer class="setup-footer glass">
-    {#if error}
-      <div class="error-banner" role="alert"><Icon name="error" size={17}/>{error}</div>
+    {#if error || (app.error && step !== 7)}
+      <div class="error-banner" role="alert"><Icon name="error" size={17}/>{error || app.error}</div>
     {/if}
     <div class="setup-footer-actions">
       <Button variant="ghost" disabled={busy} onclick={() => void later()}>稍后继续</Button>
       {#if busy}<span class="muted small" role="status">正在处理，请等待确认…</span>{/if}
       <div class="row">
-        {#if step > 0 && step < 3}<Button disabled={busy} onclick={back}>上一步</Button>{/if}
-        <Button variant="primary" loading={busy} disabled={step === 4 && pairingUnverified} onclick={() => void forward()}>
-          {step === 5 && retryRuntime ? '重启助手并重试' : labels[step]}
-        </Button>
+        {#if app.setup.rebind}<Button disabled={busy || app.pending.includes('cancel_pairing')} onclick={() => onconfirm('discard-rebind')}>放弃换绑…</Button>
+        {:else if step > 0 && step < 3}<Button disabled={busy} onclick={back}>上一步</Button>{/if}
+        {#if !app.setup.rebind || app.setup.phase !== 'recover'}
+          <Button variant="primary" loading={busy} disabled={step === 4 && pairingUnverified} onclick={() => void forward()}>
+            {step === 5 && retryRuntime ? '重启助手并重试' : labels[step]}
+          </Button>
+        {/if}
       </div>
     </div>
   </footer>
@@ -285,6 +329,7 @@
   .setup-page :global(.page-header) { margin-bottom: 0; }
   .progress-steps, .setup-content, .setup-footer { width: min(740px, 100%); margin-inline: auto; }
   .progress-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin-block: 0; padding: 5px; list-style: none; border: 1px solid var(--rim); border-radius: 28px; background: var(--glass); backdrop-filter: var(--blur); }
+  .progress-steps.rebind { grid-template-columns: 1fr 1fr; }
   .step { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 38px; padding: 3px; border-radius: 22px; color: var(--muted); font-size: 14px; font-weight: 550; }
   .step-count { display: grid; place-items: center; width: 22px; height: 22px; border: 1px solid currentColor; border-radius: 50%; font-size: 12px; }
   .step.current { background: var(--blue-fill); color: white; box-shadow: var(--shadow-contact); }

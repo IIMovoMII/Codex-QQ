@@ -3,6 +3,8 @@ from __future__ import annotations
 import copy
 import sys
 import unittest
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -91,6 +93,42 @@ class CreationTests(unittest.TestCase):
             reply = self.send('确认创建', quote=self.wizard()[-1])
         self.assertNotIn('不一致', reply)
         self.assertIn('［甲］', reply)
+
+    def test_competing_confirm_and_cancel_read_one_result_across_restarts(self):
+        _, _, _, confirm = self.wizard()
+        entered, release = threading.Event(), threading.Event()
+        create = self.backend.create_thread
+
+        def slow_create(*args):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError('test-timeout')
+            return create(*args)
+
+        def reopen():
+            store = fixture.ControlStore(Path(self.tmp.name) / 'control.sqlite')
+            return fixture.ControlRouter(store, self.controller.catalog, self.backend, self.controller.queue_func)
+
+        request = self.request('确认创建', quote=confirm)
+        other = reopen()
+        with patch.object(self.backend, 'create_thread', side_effect=slow_create) as attempt:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                task = pool.submit(self.controller.handle, request)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    for text in ('确认创建', '取消'):
+                        pending = other.handle(self.request(text, quote=confirm))
+                        self.assertNotIn('已取消', pending)
+                        self.assertNotIn(CHILD, pending)
+                        self.assertTrue(pending)
+                finally:
+                    release.set()
+                first = task.result(timeout=10)
+            self.assertIn(CHILD, first)
+            self.assertEqual(reopen().handle(self.request('确认创建', quote=confirm)), first)
+            attempt.assert_called_once()
+        self.assertEqual(len(self.backend.created), 1)
+        self.assertEqual(self.calls, [])
 
     def test_same_confirmation_and_multiple_prompt_cards_create_only_once(self):
         _, _, entry, confirm = self.wizard()

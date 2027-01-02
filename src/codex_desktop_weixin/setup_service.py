@@ -44,11 +44,15 @@ class SetupService:
         if (self.data / 'setup-reset.json').exists():
             return {'phase': 'recover', 'step': 3, 'ready': False}
         if (self.data / "setup-pending.json").exists():
-            phase = c.pending_phase(self.root, self.data)
-            if phase in ("preparing", "binding"):
+            try:
+                _, document = c.load_pending(self.root, self.data)
+                options = document["projects"][0]["platforms"][0]["options"]
+                app_id, sandbox = options["app_id"], options.get("sandbox", False)
+            except (ValueError, KeyError, IndexError, TypeError, OSError):
                 return {"phase": "recover", "step": 3, "ready": False}
             ready = self.connection_ready()
-            return {"phase": "pairing", "step": 4 if ready else 3, "ready": ready}
+            return {"phase": "pairing", "step": 4 if ready else 3, "ready": ready,
+                    "appId": app_id, "sandbox": sandbox}
         view = self._view()
         if (self.data / "settings.json").exists():
             step = view.get("step", 8)  # Existing users are never forced through first-use binding.

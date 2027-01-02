@@ -2,6 +2,7 @@
 from contextlib import closing
 from pathlib import Path
 import json
+import os
 import sqlite3
 import time
 
@@ -43,13 +44,21 @@ def _native_idle(data):
     return isinstance(turns[0], dict) and turns[0].get('status') in ('completed', 'failed', 'interrupted')
 
 
-def _local_blocker(data, journal):
+def local_blocker(data, journal):
     if journal.has_unresolved():
         return {'allowed': False, 'reason': 'operation_pending'}
     if any((data/p).exists() for p in ('setup-pending.json','setup-reset.json','state/rebinding.json',
                                      'state/config-change.json','state/install-takeover.json')):
         return {'allowed': False, 'reason': 'configuration_pending'}
-    count = sum(1 for _ in (data / 'outbox/pending').glob('*.json'))
+    # pathlib.glob may suppress filesystem errors. Only a missing directory
+    # is normal for a fresh installation.
+    try:
+        with os.scandir(data / 'outbox/pending') as entries:
+            count = sum(1 for entry in entries if entry.name.lower().endswith('.json'))
+    except FileNotFoundError:
+        count = 0
+    except OSError:
+        return {'allowed': False, 'reason': 'delivery_unknown'}
     if count:
         return {'allowed': False, 'reason': 'delivery_pending', 'count': count}
     return None
@@ -79,12 +88,15 @@ def _active_projects(catalog, ids):
 
 
 def can_update(data: Path, codex_home: Path, journal) -> dict:
-    blocked = _local_blocker(data, journal)
+    blocked = local_blocker(data, journal)
     if blocked:
         return blocked
     from process_watch import get_codex_desktop_process_status
-    if not get_codex_desktop_process_status().desktop_alive:
-        return {'allowed': True, 'reason': 'desktop_closed'}
+    desktop_alive = get_codex_desktop_process_status().desktop_alive
+    if desktop_alive is None:
+        return {'allowed': False, 'reason': 'task_state_unknown'}
+    if desktop_alive is False:
+        return local_blocker(data, journal) or {'allowed': True, 'reason': 'desktop_closed'}
     from control_catalog import LocalCatalog
     from control_backend import NativeBackend
     from desktop_control import DesktopControlError, WindowsDesktopPipe
@@ -139,4 +151,4 @@ def can_update(data: Path, codex_home: Path, journal) -> dict:
             return {'allowed': False, 'reason': 'task_timeout'}
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, sqlite3.Error, DesktopControlError):
         return {'allowed': False, 'reason': 'task_state_unknown'}
-    return _local_blocker(data, journal) or {'allowed': True, 'reason': 'idle'}
+    return local_blocker(data, journal) or {'allowed': True, 'reason': 'idle'}

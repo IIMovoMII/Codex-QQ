@@ -343,8 +343,8 @@ def read_cc_connect_pid(data_dir: Path) -> int | None:
     return pid if _pid_alive(pid) and _process_identity_matches(value, pid) else None
 
 
-def cc_connect_api_socket_path(data_dir: Path) -> Path:
-    settings = DeliverySettings.load(data_dir / "settings.json")
+def cc_connect_api_socket_path(data_dir: Path, settings: DeliverySettings | None = None) -> Path:
+    settings = settings or DeliverySettings.load(data_dir / "settings.json")
     configured = Path(settings.data_dir) if settings.data_dir else data_dir / "cc-connect-data"
     if not configured.is_absolute():
         configured = data_dir / configured
@@ -518,12 +518,12 @@ def _api_status_from_log(log_path: Path, *, start_offset: int = 0) -> str:
     return status
 
 
-def cc_connect_api_status(data_dir: Path) -> str:
+def cc_connect_api_status(data_dir: Path, *, settings: DeliverySettings | None = None) -> str:
     # A historical log line is not proof that the current bridge is alive.
     # First validate the managed process identity; otherwise a reused PID and
     # an old "api server started" line can make doctor/autostart lie forever.
     if read_cc_connect_pid(data_dir) is None:
-        socket_path = cc_connect_api_socket_path(data_dir)
+        socket_path = cc_connect_api_socket_path(data_dir, settings)
         if _socket_is_reachable(socket_path) is True:
             return "reachable_untracked"
         return "missing" if not _directory_contains_name(socket_path) else "unavailable"
@@ -537,12 +537,12 @@ def cc_connect_api_status(data_dir: Path) -> str:
         if log_path.stat().st_size < start_offset:
             # The bounded console log was truncated while the managed process
             # remained alive. A live API probe is stronger than a lost READY line.
-            if _socket_is_reachable(cc_connect_api_socket_path(data_dir)) is True:
+            if _socket_is_reachable(cc_connect_api_socket_path(data_dir, settings)) is True:
                 return 'ready'
     except OSError:
         pass
     status = _api_status_from_log(log_path, start_offset=start_offset)
-    if status == "unknown" and not _directory_contains_name(cc_connect_api_socket_path(data_dir)):
+    if status == "unknown" and not _directory_contains_name(cc_connect_api_socket_path(data_dir, settings)):
         return "missing"
     return status
 

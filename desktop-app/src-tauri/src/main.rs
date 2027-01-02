@@ -26,17 +26,54 @@ fn login_launch() -> bool {
     std::env::args().any(|s| s == "--startup")
 }
 
+fn refresh_tray(app: &AppHandle, snapshot: &serde_json::Value) {
+    let Some(status) = app.try_state::<TrayStatus>() else {
+        return;
+    };
+    let runtime = match snapshot["runtime"].as_str() {
+        Some("ready") => "运行中",
+        Some("stopped") => "已停止",
+        _ => "待核对",
+    };
+    let startup = if snapshot["startupVerified"] == true {
+        "已验证登录启动"
+    } else if snapshot["startupEnabled"] == true {
+        "已配置，待登录验证"
+    } else {
+        "未启用或待核对"
+    };
+    let _ = status.runtime.set_text(format!("助手最近状态：{runtime}"));
+    let _ = status.startup.set_text(format!("Windows 自启：{startup}"));
+}
+
 #[tauri::command]
 async fn app_request(
+    app: AppHandle,
     state: State<'_, BridgeState>,
     request: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let bridge = state.0.clone();
+    let checking = matches!(
+        request["command"].as_str(),
+        Some("get_snapshot" | "check_connections" | "run_checks")
+    );
     tauri::async_runtime::spawn_blocking(move || {
-        bridge
+        let result = bridge
             .lock()
             .map_err(|_| "本机服务锁不可用")?
-            .request(request)
+            .request(request);
+        // The menu can wait for the UI thread. Release the service lock first.
+        let snapshot = result
+            .as_ref()
+            .ok()
+            .filter(|reply| reply["status"] == "confirmed")
+            .and_then(|reply| reply["data"].get("snapshot"));
+        if let Some(value) = snapshot {
+            refresh_tray(&app, value);
+        } else if checking {
+            refresh_tray(&app, &serde_json::Value::Null);
+        }
+        result
     })
     .await
     .map_err(|_| "本机服务请求未完成")?
@@ -47,42 +84,16 @@ async fn app_snapshot(
     app: AppHandle,
     state: State<'_, BridgeState>,
 ) -> Result<serde_json::Value, String> {
-    let bridge = state.0.clone();
-    let tray_app = app.clone();
-    let result: Result<serde_json::Value, String> =
-        tauri::async_runtime::spawn_blocking(move || {
-            let request = serde_json::json!({"command":"get_snapshot", "params":{}});
-            let response = bridge
-                .lock()
-                .map_err(|_| "本机服务锁不可用")?
-                .request(request)?;
-            if response.get("status").and_then(|value| value.as_str()) != Some("confirmed") {
-                return Err("本机状态尚未确认".into());
-            }
-            let data = response
-                .get("data")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            if let Some(status) = tray_app.try_state::<TrayStatus>() {
-                let text = match data["snapshot"]["runtime"].as_str() {
-                    Some("ready") => "运行中",
-                    Some("stopped") => "已停止",
-                    _ => "待核对",
-                };
-                let _ = status.runtime.set_text(format!("助手最近状态：{text}"));
-                let text = if data["snapshot"]["startupVerified"] == true {
-                    "已验证登录启动"
-                } else if data["snapshot"]["startupEnabled"] == true {
-                    "已配置，待登录验证"
-                } else {
-                    "未启用或待核对"
-                };
-                let _ = status.startup.set_text(format!("Windows 自启：{text}"));
-            }
-            Ok(data)
-        })
+    let request = serde_json::json!({"command":"get_snapshot", "params":{}});
+    let result = app_request(app.clone(), state, request)
         .await
-        .map_err(|_| "本机状态请求未完成")?;
+        .and_then(|mut reply| {
+            if reply["status"] == "confirmed" && reply["data"]["snapshot"].is_object() {
+                Ok(reply["data"].take())
+            } else {
+                Err("本机状态尚未确认".into())
+            }
+        });
     match &result {
         Ok(data) => {
             let _ = app_appearance(

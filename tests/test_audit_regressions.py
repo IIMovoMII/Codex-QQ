@@ -20,7 +20,8 @@ import cli
 from delivery_ledger import DeliveryLedger
 from models import Confidence, Notification, Signal, SignalKind, TurnState
 from monitor import DesktopMonitor, MonitorConfig
-from notifier import DeliverySettings, NotificationDispatcher, save_delivery_settings
+from delivery_fixtures import bind
+from notifier import NotificationDispatcher
 from runtime_io import acquire_file_lock, atomic_write_json
 from state_machine import StateMachine
 from tailer import IncrementalTailer
@@ -52,7 +53,7 @@ def notification(key: str = 'audit') -> Notification:
 
 class DeliveryRegressionTests(unittest.TestCase):
     def make_dispatcher(self, root: Path, sender: object) -> NotificationDispatcher:
-        save_delivery_settings(root / 'settings.json', DeliverySettings(mode='cc-connect'))
+        bind(root)
         return NotificationDispatcher(root, sender=sender)
 
     def make_due(self, dispatcher: NotificationDispatcher) -> None:

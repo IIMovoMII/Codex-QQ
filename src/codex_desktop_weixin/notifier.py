@@ -6,15 +6,17 @@ import os
 import shutil
 import sqlite3
 import subprocess
-import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from errors import redact_error_text
+from delivery_worker import DeliveryWorker, Gateway, GatewayResult, is_local_api_delivery_error
 from delivery_ledger import DeliveryLedger, MAX_LEDGER_ROWS
+from delivery_schedule import PendingFile, PendingSchedule, ScanBudget, read_item, scan_pending, utc_time
 from models import Notification, TurnState
+from question_history import QuestionHistory, answer_masks, question_key, turn_key
 from mobile_copy import notification_heading
 from runtime_io import append_json_line, atomic_write_json
 
@@ -45,6 +47,10 @@ class DeliverySettings:
             return cls()
         except (json.JSONDecodeError, OSError, UnicodeDecodeError) as error:
             raise ValueError("Invalid notification settings") from error
+        return cls.from_dict(value)
+
+    @classmethod
+    def from_dict(cls, value: dict) -> "DeliverySettings":
         if not isinstance(value, dict):
             raise ValueError("Invalid notification settings")
         mode_value = value.get("mode", "shadow")
@@ -83,18 +89,20 @@ class DeliverySettings:
 
 
 class MessageSender(Protocol):
-    def send(self, message: str) -> tuple[bool, str]: ...
+    def send(self, message: str) -> tuple[bool | None, str]: ...
 
 
-def is_local_api_delivery_error(detail: str) -> bool:
-    lowered = detail.lower()
-    return (
-        "api.sock" in lowered
-        or "dial unix" in lowered
-        or "local api" in lowered
-        or "internal api" in lowered
-        or ('cc-connect is not running' in lowered and 'socket not found' in lowered)
-    )
+def _missing_receipt(detail: str) -> bool:
+    # The gateway CLI uses "failed to connect" even for a lost HTTP response.
+    # Only a dial failure proves the request never reached the local service.
+    text = detail.lower()
+    if 'qqbot: get token:' in text or 'qqbot: token refresh on 401:' in text:
+        return False
+    return (not text or any(token in text for token in (
+        'failed to connect', 'read unix', 'write unix', 'connection reset',
+        'qqbot: api request failed:', 'qqbot: api retry failed:',
+        'broken pipe', 'timeout', 'timed out', 'deadline exceeded', 'eof',
+    ))) and not is_local_api_delivery_error(text)
 
 
 def recover_local_cc_connect(data_dir: Path) -> tuple[bool, str]:
@@ -120,7 +128,7 @@ class CCConnectSender:
             command.extend(["--data-dir", self.settings.data_dir])
         return command
 
-    def send(self, message: str) -> tuple[bool, str]:
+    def send(self, message: str) -> tuple[bool | None, str]:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         try:
             result = subprocess.run(
@@ -141,10 +149,14 @@ class CCConnectSender:
         except FileNotFoundError:
             return False, "找不到 cc-connect 可执行文件。"
         except subprocess.TimeoutExpired:
-            return False, "cc-connect 发送超时。"
-        except OSError as error:
+            return None, "cc-connect 发送超时，请在 QQ 中核对。"
+        except PermissionError as error:
             return False, redact_error_text(str(error), limit=300)
+        except OSError:
+            return None, "未收到网关回执，请在 QQ 中核对。"
         detail = (result.stderr or result.stdout or "").strip()
+        if result.returncode and (result.returncode != 1 or _missing_receipt(detail)):
+            return None, "网关未返回明确的发送结果。"
         return result.returncode == 0, redact_error_text(detail, limit=500)
 
 
@@ -204,19 +216,26 @@ class NotificationDispatcher:
         self.sent_state = data_dir / "outbox" / "sent-state"
         self.failed = data_dir / "outbox" / "failed"
         self.dead_letter = data_dir / "outbox" / "dead-letter"
-        for path in (self.logs, self.pending, self.sent, self.sent_state, self.failed, self.dead_letter):
+        self.held = data_dir / "outbox" / "held"
+        for path in (self.logs, self.pending, self.sent, self.sent_state, self.failed, self.dead_letter, self.held):
             path.mkdir(parents=True, exist_ok=True)
         self.settings_path = data_dir / "settings.json"
         self.settings = DeliverySettings.load(self.settings_path)
         self.shadow = ShadowNotifier(self.logs / "shadow-notifications.jsonl")
         self.delivery_log = self.logs / "delivery.jsonl"
         self.sender = sender or CCConnectSender(self.settings)
-        self._last_local_recovery: float | None = None
-        self._local_recovery_cooldown = 60.0
+        self._gateway = Gateway()
+        self._worker: DeliveryWorker | None = None
         self._notification_scope = self._derive_notification_scope()
         self._control_store = self._open_control_store()
         self.ledger = DeliveryLedger(data_dir / 'state' / 'delivery.sqlite', pending=self.pending,
-                                     retained=(self.dead_letter,))
+                                     retained=(self.dead_letter, self.held))
+        self._binding = self._read_binding() if self.settings.mode == 'cc-connect' else None
+        self._schedule = PendingSchedule()
+        self._questions = QuestionHistory(self.ledger, self.held, MAX_PENDING_FILES)
+        self._held_files = None
+        self._restoring = bool(self._binding)
+        self._restore_when_empty = False
         # If every durable success write fails, stop further sends until this
         # one fact is saved. Memory remains bounded even during disk failure.
         self._unrecorded_success: tuple[Path, dict] | None = None
@@ -226,7 +245,7 @@ class NotificationDispatcher:
         for path in sorted(self.logs.glob("shadow-notifications*.jsonl"),
                            key=lambda p: p.stat().st_mtime, reverse=True)[:5]:
             try:
-                with path.open("r", encoding="utf-8") as stream:
+                with path.open('rb') as stream:
                     for line in stream:
                         try:
                             row = json.loads(line)
@@ -244,7 +263,7 @@ class NotificationDispatcher:
         for path in sorted(self.logs.glob('delivery*.jsonl'),
                            key=lambda p: p.stat().st_mtime, reverse=True)[:5]:
             try:
-                stream = path.open('r', encoding='utf-8')
+                stream = path.open('rb')
             except OSError:
                 continue
             with stream:
@@ -262,6 +281,72 @@ class NotificationDispatcher:
                         continue
         self.ledger.import_facts(shadowed, delivered)
         self.ledger.prune(self.pending, self.dead_letter)
+
+    def _read_binding(self) -> str | None:
+        """Match the same project and QQ platform used by configuration commits."""
+        from configuration_service import selected
+
+        try:
+            current = selected(self.data_dir)
+            settings = current.settings
+            if (settings.get('project') != self.settings.project
+                    or settings.get('config_path') != self.settings.config_path
+                    or settings.get('data_dir', '') != self.settings.data_dir
+                    or settings.get('session') != self.settings.session):
+                return None
+            return current.recipient()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
+
+    def _restore_matching(self, budget: ScanBudget) -> None:
+        """Resume the held scan without evicting any active notices."""
+        if self._held_files is None:
+            self._held_files = self.held.glob('*.json')
+            self._restore_when_empty = False
+        usage = None
+        while budget.take():
+            path = next(self._held_files, None)
+            if path is None:
+                break
+            try:
+                size = path.stat().st_size
+                if not 0 < size <= MAX_PENDING_BYTES:
+                    continue
+                item = read_item(path)
+                if item.get('delivery_state') in (None, 'pending'):
+                    reason, _ = self._questions.status(path.name, item)
+                    if reason:
+                        self._retire_async_notice(path, item['notification'], reason)
+                        continue
+                if item.get('recipient') != self._binding:
+                    continue
+                if usage is None:
+                    entries, total = self._pending_entries()
+                    usage = len(entries)
+                if usage >= MAX_PENDING_FILES or total + size > MAX_PENDING_BYTES:
+                    self._restore_when_empty = True
+                    break
+                target = self.pending / path.name
+                if not target.exists():
+                    os.replace(path, target)
+                    self._schedule.wake()
+                    total += size
+                    usage += 1
+            except (OSError, ValueError, TypeError, RecursionError):
+                continue
+        else:
+            return
+        self._held_files = None
+        self._restoring = False
+
+    def _hold(self, path: Path) -> None:
+        # A failed move leaves the original in pending, still ineligible for sending.
+        try:
+            target = self.held / path.name
+            if not target.exists():
+                os.replace(path, target)
+        except OSError:
+            pass
 
     def _derive_notification_scope(self) -> str | None:
         """Return the configured QQ recipient's exact router scope."""
@@ -299,22 +384,15 @@ class NotificationDispatcher:
         except (OSError, ValueError, sqlite3.Error, TypeError):
             return None
 
-    def _pending_entries(self) -> tuple[list[tuple[float, Path, int]], int]:
-        entries: list[tuple[float, Path, int]] = []
-        total = 0
-        for path in self.pending.glob('*.json'):
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            size = max(0, int(stat.st_size))
-            entries.append((float(stat.st_mtime), path, size))
-            total += size
-        return entries, total
+    def _pending_entries(self) -> tuple[list[PendingFile], int]:
+        return scan_pending(self.pending)
 
     def _dead_letter(self, path: Path, reason: str) -> None:
         """Move an unsent notice to a bounded, auditable terminal state."""
         destination = self.dead_letter / path.name
+        if destination.exists():
+            path.unlink(missing_ok=True)
+            return
         try:
             os.replace(path, destination)
         except FileNotFoundError:
@@ -324,36 +402,34 @@ class NotificationDispatcher:
         try:
             value = json.loads(destination.read_text(encoding='utf-8'))
             if isinstance(value, dict):
+                if value.get('delivery_state') == 'sending':
+                    value['delivery_state'] = 'terminated' if reason == 'question-expired' else 'unknown'
+                    value.pop('next_attempt_at', None)
                 value['dead_letter_reason'] = reason
                 value['dead_lettered_at'] = datetime.now(timezone.utc).isoformat()
                 atomic_write_json(destination, value)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        except (OSError, ValueError, TypeError, RecursionError):
             pass
-        try:
-            append_json_line(self.delivery_log, {
-                'at': datetime.now(timezone.utc).isoformat(),
-                'item': path.name,
-                'event': 'dead_letter',
-                'reason': reason,
-            })
-        except OSError:
-            pass
+        self._log_delivery(item=path.name, event='dead_letter', reason=reason)
 
-    def _enforce_pending_limits(self, *, incoming_bytes: int = 0) -> None:
+    def _enforce_pending_limits(self, *, incoming_bytes: int = 0) -> list[PendingFile]:
         if incoming_bytes > MAX_PENDING_BYTES:
             raise OSError('notification-outbox-item-too-large')
         entries, total = self._pending_entries()
-        count = len(entries)
-        if count + (1 if incoming_bytes else 0) <= MAX_PENDING_FILES and total + incoming_bytes <= MAX_PENDING_BYTES:
-            return
-        for _modified, path, size in sorted(entries, key=lambda item: (item[0], item[1].name)):
-            if count + (1 if incoming_bytes else 0) <= MAX_PENDING_FILES and total + incoming_bytes <= MAX_PENDING_BYTES:
-                break
-            self._dead_letter(path, 'pending-capacity')
-            count -= 1
-            total = max(0, total - size)
-        if count + (1 if incoming_bytes else 0) > MAX_PENDING_FILES or total + incoming_bytes > MAX_PENDING_BYTES:
-            raise OSError('notification-outbox-capacity')
+        capacity = MAX_PENDING_FILES - int(incoming_bytes > 0)
+        if len(entries) <= capacity and total + incoming_bytes <= MAX_PENDING_BYTES:
+            return entries
+        # A live intent is the update barrier and must survive capacity pressure.
+        active = self._active_path()
+        entries.sort(key=lambda entry: (entry.path == active, entry.modified_ns, entry.path.name))
+        for index, entry in enumerate(entries):
+            if len(entries) - index <= capacity and total + incoming_bytes <= MAX_PENDING_BYTES:
+                return entries[index:]
+            if entry.path == active:
+                raise OSError('notification-outbox-capacity')
+            self._dead_letter(entry.path, 'pending-capacity')
+            total -= entry.size
+        return []
 
     @property
     def log_path(self) -> Path:
@@ -375,6 +451,7 @@ class NotificationDispatcher:
         name = self._item_name(notification)
         if self.settings.mode == "cc-connect":
             if ((self.sent / name).exists() or (self.pending / name).exists()
+                    or (self.held / name).exists()
                     or (self.dead_letter / name).exists()
                     or (self.sent_state / name).exists()
                     or self.ledger.contains(name, delivered=True)
@@ -385,13 +462,22 @@ class NotificationDispatcher:
             reference_token = self._reference_token(notification)
             item = {
                 "notification": notification.to_dict(),
+                "recipient": self._binding,
                 "message": format_notification(notification, reference_token=reference_token),
                 "attempts": 0,
                 "next_attempt_at": notification.created_at.isoformat(),
             }
+            if notification.state == TurnState.QUESTION_AVAILABLE:
+                reason, indices = self._questions.status(name, item)
+                if reason:
+                    self._retire_async_notice(self.pending / name, item['notification'], reason)
+                    return
+                if indices:
+                    item['answered_question_indices'] = indices
             encoded_size = len(json.dumps(item, ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8'))
             self._enforce_pending_limits(incoming_bytes=encoded_size)
             atomic_write_json(self.pending / name, item)
+            self._schedule.wake()
         if not self.ledger.contains(name):
             self.shadow.emit(notification)
             self.ledger.record(name)
@@ -418,202 +504,287 @@ class NotificationDispatcher:
                 pass
         return self._archive_sent(path) or durable
 
-    def resolve_async_answers(self, session_id: str, answers: list[dict]) -> int:
-        """Retire only this batch's unsent notice once ALL its questions were answered.
+    def _expired(self, path: Path, item: dict) -> bool:
+        return self._questions.status(path.name, item)[0] is not None
 
-        Runs on actual incremental answer events, never a polling/timeout scan.
-        Sent messages are not recalled; no answer text is stored or forwarded.
-        """
-        from async_questions import CALL_ID, batch_key
-        grouped: dict[str, set[int]] = {}
-        for row in answers:
-            if not isinstance(row, dict):
-                continue
-            call, index = row.get('call_id'), row.get('index')
-            if (isinstance(call, str) and CALL_ID.fullmatch(call) and isinstance(index, int)
-                    and not isinstance(index, bool) and 0 <= index <= 2):
-                grouped.setdefault(call, set()).add(index)
+    def resolve_async_answers(self, session_id: str, answers: list[dict]) -> int:
+        """Retain only answer indices. A temporarily locked file can be reconciled later."""
+        masks = answer_masks(session_id, answers)
+        active = self._worker.active if self._worker else None
+        if active and active.path.name in masks:
+            reason, indices = self._questions.answered(active.path.name, active.original, masks[active.path.name])
+            if reason:
+                active.expired.set()
+            elif indices:
+                active.original['answered_question_indices'] = indices
+        self._questions.observe(masks)
+        return self._refresh_questions(set(masks))
+
+    def close_async_turn(self, session_id: str, turn_id: str) -> int:
+        """Commit the turn end before the monitor advances its transcript cursor."""
+        key = turn_key(session_id, turn_id)
+        names = self._questions.matching(key)
+        active = self._worker.active if self._worker else None
+        if active and question_key(active.original.get('notification')) == key:
+            active.expired.set()
+            names.add(active.path.name)
+        self._questions.observe({key: 0})
+        return self._refresh_questions(names)
+
+    def _refresh_questions(self, names: set[str]) -> int:
+        # These names are hints. Unindexed records are checked by the scheduler
+        # and again at delivery, including after a restart or a binding change.
+        if not names:
+            return 0
+        self._schedule.wake(names)
         retired = 0
-        for call, new_indices in grouped.items():
-            name = hashlib.sha256(batch_key(session_id, call).encode('utf-8')).hexdigest()[:32] + '.json'
+        active = self._worker.active if self._worker else None
+        budget = ScanBudget(0.04)
+        for name in sorted(names, key=lambda name: not active or name != active.path.name):
+            if not budget.take():
+                break
+            live = active if active and name == active.path.name else None
             path = self.pending / name
             try:
-                if not 0 < path.stat().st_size <= 128 * 1024:
-                    continue
-                item = json.loads(path.read_text(encoding='utf-8'))
-                note = item.get('notification') if isinstance(item, dict) else None
-                if (not isinstance(note, dict) or note.get('state') != TurnState.QUESTION_AVAILABLE.value
-                        or note.get('session_id') != session_id or note.get('question_call_id') != call):
-                    continue
-                count = note.get('question_count')
-                old_indices = item.get('answered_question_indices', [])
-                if (not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= 3
-                        or not isinstance(old_indices, list) or len(old_indices) > 3
-                        or any(not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < count for i in old_indices)):
-                    continue
-                indices = set(old_indices) | {i for i in new_indices if i < count}
-                if indices == set(old_indices):
-                    continue
-                item['answered_question_indices'] = sorted(indices)
-                if len(indices) == count:
-                    item['obsolete_reason'] = 'async-questions-answered'
-                    self._retire_async_notice(path, note, item['obsolete_reason'])
-                    retired += 1
+                if not live and not path.exists():
+                    path = self.held / name
+                if live:
+                    item = live.original
                 else:
-                    atomic_write_json(path, item)
-            except (OSError, ValueError, TypeError):
-                # A malformed optional notice must not stop ordinary delivery.
-                continue
+                    if not 0 < path.stat().st_size <= 128 * 1024:
+                        continue
+                    item = read_item(path)
+                    if item.get('delivery_state') not in (None, 'pending'):
+                        continue
+                reason, indices = self._questions.status(name, item)
+                if reason:
+                    self._retire_async_notice(path, item['notification'], reason)
+                    retired += 1
+                elif indices and indices != item.get('answered_question_indices'):
+                    item['answered_question_indices'] = indices
+                    if not live:
+                        atomic_write_json(path, item)
+            except (OSError, ValueError, TypeError, RecursionError):
+                continue  # Durable evidence remains even if cleanup must wait.
         return retired
 
     def _retire_async_notice(self, path: Path, note: dict, reason: str) -> None:
         destination = self.data_dir / 'outbox' / 'obsolete' / path.name
+        active = self._worker.active if self._worker else None
+        if active and active.path == path:
+            active.expired.set()
         destination.parent.mkdir(parents=True, exist_ok=True)
         # A small tombstone is durable BEFORE pending deletion. A crash cannot
         # cause this expired question to be sent on the next flush.
         atomic_write_json(destination, {k: note.get(k) for k in
                           ('session_id', 'turn_id', 'question_call_id', 'dedupe_key')} | {'reason': reason})
-        path.unlink(missing_ok=True)
-        append_json_line(self.delivery_log, {'at': datetime.now(timezone.utc).isoformat(),
-                        'item': path.name, 'status': 'obsolete', 'reason': reason})
+        # A live call may still succeed or return an ambiguous result.
+        if not active or active.path != path:
+            path.unlink(missing_ok=True)
+        self._log_delivery(item=path.name, status='obsolete', reason=reason)
 
-    def close_async_turn(self, session_id: str, turn_id: str) -> int:
-        """An actual native end/interrupt expires this turn's UNSENT questions.
+    def _candidate(self, path: Path, now: datetime) -> dict | None:
+        """Resolve terminal evidence first, then re-read the current record."""
+        if (self.ledger.contains(path.name, delivered=True) or (self.sent / path.name).exists()
+                or (self.sent_state / path.name).exists()):
+            self._archive_sent(path)
+            return None
+        if (self.dead_letter / path.name).exists():
+            path.unlink(missing_ok=True)
+            return None
+        item = read_item(path)
+        state = item.get('delivery_state')
+        if state == 'sent':
+            self._archive_sent(path)
+            return None
+        if state in ('sending', 'unknown'):
+            self._dead_letter(path, 'delivery-unconfirmed')
+            return None
+        # An expiry proves the question was answered, never that an in-flight
+        # gateway call was rejected. Resolve ambiguous attempts above first.
+        if (self.data_dir / 'outbox' / 'obsolete' / path.name).exists():
+            path.unlink(missing_ok=True)
+            return None
+        if state in ('failed', 'terminated'):
+            self._dead_letter(path, 'delivery-terminated')
+            return None
+        note = item.get('notification')
+        if isinstance(note, dict) and note.get('state') == TurnState.CRASHED.value:
+            self._retire_async_notice(path, note, 'process-exit-notifications-disabled')
+            return None
+        reason, indices = self._questions.status(path.name, item)
+        if reason:
+            self._retire_async_notice(path, note, reason)
+            return None
+        if indices:
+            item['answered_question_indices'] = indices
+        if not self._binding or item.get('recipient') != self._binding:
+            self._hold(path)
+            return None
+        attempts = item.get('attempts', 0)
+        if (state not in (None, 'pending') or not isinstance(note, dict)
+                or type(attempts) is not int or attempts < 0
+                or not isinstance(item.get('message'), str) or not item['message'].strip()):
+            raise ValueError('invalid-notification-record')
+        utc_time(note.get('created_at'))
+        if utc_time(item.get('next_attempt_at')) > now:
+            return None
+        return item
 
-        Inspects the existing small outbox only on a terminal event, never every
-        second, and never reads Codex history or recalls already sent messages.
-        """
-        retired = 0
-        for path in self.pending.glob('*.json'):
+    def _log_delivery(self, **fields) -> None:
+        try:
+            append_json_line(self.delivery_log, {'at': datetime.now(timezone.utc).isoformat(), **fields})
+        except OSError:
+            pass  # The outbox transition must not depend on this diagnostic journal.
+
+    def start_delivery(self, *, stopping: Callable[[], bool], wake: Callable[[], None]) -> None:
+        if self._worker is not None:
+            raise RuntimeError('delivery-already-started')
+        if self.settings.mode == 'cc-connect':
+            self._worker = DeliveryWorker(stopping, wake)
+
+    def stop_delivery(self) -> None:
+        self._questions.close()
+        self._held_files = None
+        if self._worker is not None:
+            self._worker.close()
             try:
-                if not 0 < path.stat().st_size <= 128 * 1024:
-                    continue
-                item = json.loads(path.read_text(encoding='utf-8'))
-                note = item.get('notification') if isinstance(item, dict) else None
-                if (isinstance(note, dict) and note.get('state') == TurnState.QUESTION_AVAILABLE.value
-                        and note.get('session_id') == session_id and note.get('turn_id') == turn_id):
-                    self._retire_async_notice(path, note, 'native-turn-ended')
-                    retired += 1
-            except (OSError, ValueError, TypeError):
-                continue
-        return retired
+                self._collect()
+            finally:
+                self._worker = None
 
-    def flush(self, *, max_items: int = 1) -> int:
-        if self.settings.mode != "cc-connect":
+    def _active_path(self) -> Path | None:
+        active = self._worker.active if self._worker else None
+        return active.path if active else None
+
+    def _collect(self) -> None:
+        finished = self._worker.take() if self._worker else None
+        if finished:
+            self._finish(finished.path, finished.original, finished.future.result(),
+                         expired=finished.expired.is_set())
+
+    def _deliver(self, path: Path, item: dict) -> bool:
+        # Persist BEFORE crossing the process boundary. Older readers only
+        # understand next_attempt_at, so they must see this attempt as deferred.
+        intent = dict(item, delivery_state='sending', attempts=item.get('attempts', 0) + 1,
+                      next_attempt_at=datetime.max.replace(tzinfo=timezone.utc).isoformat())
+        atomic_write_json(path, intent)
+        message, binding = item['message'], item['recipient']
+
+        def deliver(cancelled):
+            def allowed():
+                return not cancelled() and self._read_binding() == binding and not cancelled()
+            return self._gateway.deliver(message, self.sender.send,
+                                         lambda: recover_local_cc_connect(self.data_dir), allowed)
+
+        if self._worker is None:
+            return self._finish(path, item, deliver(lambda: False))
+        self._worker.submit(path, item, deliver)
+        return False
+
+    def _finish(self, path: Path, original: dict, result: GatewayResult | None,
+                *, expired: bool = False) -> bool:
+        if result is None or result.success is False:
+            if (self.data_dir / 'outbox' / 'obsolete' / path.name).exists():
+                path.unlink(missing_ok=True)
+                return False
+            if expired:
+                # Expiry was observed but its durable marker could not be saved.
+                # Never retry this question after an explicit rejection.
+                self._dead_letter(path, 'question-expired')
+                return False
+            if result is None:
+                atomic_write_json(path, original)
+                return False
+        attempts = original.get('attempts', 0) + 1
+        item = dict(original, attempts=attempts)
+        success, detail = result.success, result.detail
+        now = datetime.now(timezone.utc)
+        if result.recovery:
+            recovered, reason = result.recovery
+            self._log_delivery(item=path.name, event='recovery', recovery_success=recovered,
+                               attempt=attempts, recovery='cc_connect_local_api', detail=reason)
+        self._log_delivery(item=path.name, event='delivery', success=success, attempt=attempts, detail=detail)
+        if success is None:
+            self._dead_letter(path, 'delivery-unconfirmed')
+            return False
+        if success:
+            item.update(delivery_state='sent', sent_at=now.isoformat())
+            item.pop('next_attempt_at', None)
+            if not self._persist_success(path, item):
+                self._unrecorded_success = (path, item)
+            return True
+        delay = min(300, 5 * (2 ** min(attempts - 1, 6)))
+        item.pop('delivery_state', None)
+        item.update(next_attempt_at=(now + timedelta(seconds=delay)).isoformat(), last_error=detail)
+        atomic_write_json(path, item)
+        return False
+
+    @property
+    def scanning(self) -> bool:
+        return (self._active_path() is None and
+                (self._schedule.scanning or self._restoring or self._questions.cleaning))
+
+    def flush(self, *, max_items: int = 1, scan_seconds: float | None = None) -> int:
+        if max_items <= 0:
             return 0
-        # Bound legacy queues left by an older build before creating the scan
-        # list. New queues are kept below the same limits by emit().
-        self._enforce_pending_limits()
+        self._collect()
+        self._questions.retry()
+        if self._questions.cleaning:
+            try:
+                self._questions.clean_one()
+            except sqlite3.Error as error:
+                self._log_delivery(event='question_cleanup', detail=type(error).__name__)
+        if self.settings.mode != 'cc-connect':
+            return 0
+        if self._active_path() is not None:
+            return 0
         if self._unrecorded_success is not None:
             path, item = self._unrecorded_success
             if not self._persist_success(path, item):
                 return 0
             self._unrecorded_success = None
+        budget = ScanBudget(scan_seconds)
+        if self._binding is None:
+            self._binding = self._read_binding()
+            self._restoring = bool(self._binding)
+        elif self._restore_when_empty and not next(self.pending.glob('*.json'), None):
+            self._restoring = True
+        if self._restoring:
+            self._restore_matching(budget)
+            if self._restoring:
+                return 0
+        now = datetime.now(timezone.utc)
+        stamp = self.pending.stat().st_mtime_ns
+        if self._schedule.sleeping(stamp, now, self._binding):
+            return 0
+        entries = self._enforce_pending_limits()
         delivered = 0
         attempted = 0
-        now = datetime.now(timezone.utc)
-        pending_rows = []
-        for path in self.pending.glob("*.json"):
-            try:
-                item = json.loads(path.read_text(encoding="utf-8"))
-                note = item.get("notification") if isinstance(item, dict) else None
-                created = datetime.fromisoformat(str(note.get("created_at")).replace("Z", "+00:00")) if isinstance(note, dict) else datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-                due = datetime.fromisoformat(str(item.get("next_attempt_at")).replace("Z", "+00:00"))
-                pending_rows.append((created.astimezone(timezone.utc), due.astimezone(timezone.utc), path, item))
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                pending_rows.append((datetime.max.replace(tzinfo=timezone.utc), datetime.min.replace(tzinfo=timezone.utc), path, None))
-        pending_rows.sort(key=lambda row: (row[0], row[1], row[2].name))
-        for _created, _due, path, loaded_item in pending_rows:
-            if attempted >= max_items:
+        candidates = self._schedule.candidates(entries, now, stamp, self._binding, budget, self._expired)
+        for path in candidates:
+            if not budget.take():
+                self._schedule.scanning = True
                 break
             try:
-                if (self.ledger.contains(path.name, delivered=True) or (self.sent / path.name).exists()
-                        or (self.sent_state / path.name).exists()):
-                    self._archive_sent(path)
-                    continue
-                if (self.data_dir / 'outbox' / 'obsolete' / path.name).exists():
-                    path.unlink(missing_ok=True)
-                    continue
-                item = loaded_item if loaded_item is not None else json.loads(path.read_text(encoding="utf-8"))
-                if item.get('delivery_state') == 'sent':
-                    self._archive_sent(path)
-                    continue
-                note = item.get('notification') or {}
-                if isinstance(note, dict) and note.get('state') == TurnState.CRASHED.value:
-                    self._retire_async_notice(path, note, 'process-exit-notifications-disabled')
-                    continue
-                next_attempt = datetime.fromisoformat(str(item.get("next_attempt_at")).replace("Z", "+00:00")).astimezone(timezone.utc)
-                if next_attempt > now:
-                    continue
-                attempted += 1
-                success, detail = self.sender.send(str(item.get("message") or ""))
-                if not success and is_local_api_delivery_error(detail):
-                    monotonic_now = time.monotonic()
-                    if (
-                        self._last_local_recovery is None
-                        or monotonic_now - self._last_local_recovery >= self._local_recovery_cooldown
-                    ):
-                        self._last_local_recovery = monotonic_now
-                        recovered, recovery_detail = recover_local_cc_connect(self.data_dir)
-                        append_json_line(
-                            self.delivery_log,
-                            {
-                                "at": now.isoformat(),
-                                "item": path.name,
-                                "event": "recovery",
-                                "recovery_success": recovered,
-                                "attempt": int(item.get("attempts", 0)),
-                                "recovery": "cc_connect_local_api",
-                                "detail": recovery_detail,
-                            },
-                        )
-                        if recovered:
-                            success, detail = self.sender.send(str(item.get("message") or ""))
-                        else:
-                            detail = f"{detail}; 自动恢复失败：{recovery_detail}"
-                attempts = int(item.get("attempts", 0)) + 1
-            except sqlite3.Error:
-                # An unreadable success ledger is never permission to resend
-                # or quarantine a potentially delivered pending notification.
-                raise
-            except Exception as error:
-                detail = redact_error_text(str(error), limit=300)
-                append_json_line(
-                    self.delivery_log,
-                    {"at": now.isoformat(), "item": path.name, "success": False, "attempt": 0, "detail": detail},
-                )
-                try:
-                    os.replace(path, self.failed / path.name)
-                except OSError:
-                    pass
-                attempted += 1
-                continue
-            try:
-                append_json_line(
-                    self.delivery_log,
-                    {"at": now.isoformat(), "item": path.name, "event": "delivery", "success": success,
-                     "attempt": attempts, "detail": detail},
-                )
+                item = self._candidate(path, now)
             except OSError:
-                # The pending record below still gets a durable sent marker.
-                pass
-            if success:
-                # Persist the external success before archive movement. If a
-                # Windows scanner holds the file, the next process only retries
-                # the rename and never sends the notification again.
-                item['delivery_state'] = 'sent'
-                item['sent_at'] = now.isoformat()
-                if not self._persist_success(path, item):
-                    self._unrecorded_success = (path, item)
-                    delivered += 1
-                    break
-                delivered += 1
+                self._schedule.postpone(path, now)
+                continue  # A locked file is neither a rejection nor a corrupt payload.
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                self._log_delivery(item=path.name, event='invalid_record', detail='通知记录无法读取。')
+                os.replace(path, self.failed / path.name)
                 continue
-            delay = min(300, 5 * (2 ** min(attempts - 1, 6)))
-            item["attempts"] = attempts
-            item["next_attempt_at"] = (now + timedelta(seconds=delay)).isoformat()
-            item["last_error"] = detail
-            atomic_write_json(path, item)
+            if item is None:
+                if path.exists():
+                    self._schedule.postpone(path, now)
+                continue
+            if self._read_binding() != self._binding:
+                break
+            attempted += 1
+            delivered += int(self._deliver(path, item))
+            if self._worker is not None or attempted >= max_items or self._unrecorded_success is not None:
+                break
         return delivered
 
     def _archive_sent(self, path: Path) -> bool:

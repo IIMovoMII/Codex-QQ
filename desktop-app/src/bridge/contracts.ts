@@ -21,6 +21,7 @@ export interface Snapshot {
   qq: 'ready' | 'offline' | 'unknown';
   qqApi?: string;
   configured: boolean;
+  configurationIssue?: boolean;
   appId: string;
   sandbox: boolean;
   identity: string;
@@ -48,7 +49,16 @@ export interface Delivery {
   title: string;
   target: string;
   state: DeliveryState;
+  holdReason?: 'original_binding' | 'missing_binding';
   timeline?: { time: string; label: string; icon: string }[];
+}
+export interface DeliveryPage {
+  deliveries: Delivery[];
+  counts?: Record<'all' | 'review' | 'pending' | 'sent' | 'terminated', number>;
+  available?: number;
+  total?: number;
+  loading?: boolean;
+  hasMore?: boolean;
 }
 export interface UpdateGuard {
   allowed: boolean;
@@ -68,14 +78,11 @@ export interface CommandResult {
   status: 'confirmed' | 'unknown';
   preview: boolean;
   errorCode?: string;
-  data?: {
+  data?: Partial<DeliveryPage> & {
     snapshot?: Snapshot;
     preferences?: Partial<Preferences> & { revision?: number };
     checks?: Record<string, boolean>;
     setup?: SetupState;
-    deliveries?: Delivery[];
-    total?: number;
-    hasMore?: boolean;
     logs?: { time: string; level: string; component: string; text: string }[];
     exportPath?: string;
     update?: { status: string; version?: string; currentVersion?: string; notes?: string; bytes?: number; packageId?: string; guard?: UpdateGuard };
@@ -83,12 +90,12 @@ export interface CommandResult {
     storage?: UpdateStorage;
   };
 }
-export interface SetupState { phase: 'new' | 'pairing' | 'configured' | 'recover'; step: number; ready: boolean; rebind?: boolean }
+export interface SetupState { phase: 'new' | 'pairing' | 'configured' | 'recover'; step: number; ready: boolean; rebind?: boolean; appId?: string; sandbox?: boolean }
 export type Command =
   | 'get_snapshot' | 'check_connections' | 'start_runtime' | 'stop_runtime' | 'restart_runtime'
   | 'set_startup' | 'repair_startup' | 'patch_preferences' | 'install_hooks' | 'commit_config_change'
   | 'complete_binding' | 'send_test_message' | 'record_user_confirmation'
-  | 'prepare_files' | 'begin_rebind' | 'begin_pairing' | 'edit_pairing' | 'cancel_pairing' | 'recover_setup'
+  | 'prepare_files' | 'begin_rebind' | 'begin_pairing' | 'edit_pairing' | 'pause_pairing' | 'cancel_pairing' | 'recover_setup'
   | 'run_checks' | 'check_update' | 'download_update' | 'cancel_update' | 'apply_update' | 'get_update_guard' | 'get_update_storage' | 'clean_update_storage' | 'discard_update' | 'get_setup_state' | 'robot_ready' | 'get_operation' | 'advance_setup'
   | 'list_notifications' | 'list_logs' | 'export_diagnostics' | 'open_codex' | 'open_known_folder' | 'open_allowed_url';
 
