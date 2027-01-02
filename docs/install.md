@@ -1,6 +1,6 @@
 # 安装与更新
 
-首次使用请[下载中文桌面安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.4/CodexQQ-Setup-1.1.4-windows-x64.exe)。已安装的用户请直接看[更新桌面应用](#更新桌面应用)。原有[源码安装](#源码安装)可继续使用。
+首次使用请[下载中文桌面安装包](https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.5/CodexQQ-Setup-1.1.5-windows-x64.exe)。已安装的用户请直接看[更新桌面应用](#更新桌面应用)。原有[源码安装](#源码安装)可继续使用。
 
 ## 准备
 
@@ -20,7 +20,7 @@
 
 一次性等待只针对当前验签包，不会改长期偏好。如果已开启“自动下载并在空闲时安装”，助手会自动复查，无需另选一次性等待。旧版更新到本版时继续使用旧版按钮和空闲检查。
 
-升级会保留 QQ 绑定、设置和运行数据，无需卸载。找不到入口、检查不到新版或安装被暂缓时，请看[应用内无法更新](troubleshooting.md#应用内无法更新)。
+升级会保留 QQ 绑定、设置和运行数据，无需卸载。安装前如果刚有新通知进入队列，助手会恢复原来运行的监听并保留下载。等投递结束后即可重试。找不到入口、检查不到新版或安装被暂缓时，请看[应用内无法更新](troubleshooting.md#应用内无法更新)。
 
 ## 管理更新占用
 
@@ -36,7 +36,7 @@
 
 ## 中文桌面安装器
 
-下载 `CodexQQ-Setup-1.1.4-windows-x64.exe` 后，可用 `Get-FileHash .\CodexQQ-Setup-1.1.4-windows-x64.exe -Algorithm SHA256` 与 `SHA256SUMS.txt` 核对。同页提供应用更新签名、许可证和发行说明。[GitHub 发行页面](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.4)
+下载 `CodexQQ-Setup-1.1.5-windows-x64.exe` 后，可用 `Get-FileHash .\CodexQQ-Setup-1.1.5-windows-x64.exe -Algorithm SHA256` 与 `SHA256SUMS.txt` 核对。同页提供应用更新签名、许可证和发行说明。[GitHub 发行页面](https://github.com/IIMovoMII/Codex-QQ/releases/tag/app-v1.1.5)
 
 运行安装器，按中文提示安装到当前用户目录。默认程序路径为 `%LOCALAPPDATA%\Programs\CodexQQ`；日常使用开始菜单中的“Codex QQ 助手”。程序目录内的运行组件需完整保留。
 
@@ -77,6 +77,8 @@
 每次发送任务都要引用目标提醒或对话回执。可在桌面助手的“QQ 指令”页查看分步示例。
 
 打开“连接与授权 → QQ 机器人”。“检查连接”不会发消息。选择“发送测试消息…”后，核对机器人与测试正文，确认后向已配置的通知会话发送一次。平台受理、电脑 QQ 实收和手机推送分别核对。只有在手机看到测试消息后，才点击“我已在手机收到”。
+
+如果需要更换机器人或接收人，按[更换 QQ 绑定](usage.md#更换-qq-绑定)操作。换绑暂停后可在概览继续。原会话的积压提醒不会转给新接收人。
 
 ## 进度、数据与恢复
 
