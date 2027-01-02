@@ -1,11 +1,11 @@
 {
-  "version": "1.1.5",
-  "notes": "支持暂停和继续换绑，通知记录更容易查找，升级时会再次核对监听状态。\n\n- 可从概览或连接页继续换绑。切换后为原接收人保留积压提醒，发送结果不明时可在“待核对”查看。\n- QQ 回复按本条引用定位对话，保留已经拿到的队列编号。网关响应慢时也能记录后续任务。\n- 通知页先展示首批记录。较早的失败提醒也可筛选、翻页查看。\n- 托盘与主窗口同步显示监听状态。停止监听时若出现新的待发通知，更新会暂缓并保留下载。\n\n覆盖升级前请等任务、排队消息和通知处理完成，保存配置并从托盘退出助手。安装到原目录，无需卸载或重新绑定。\n",
-  "pub_date": "2027-01-02T04:07:55.536330+00:00",
+  "version": "1.1.6",
+  "notes": "Codex 任务运行时也能升级 QQ 助手。只需等排队消息、正在处理的 QQ 回复和待发通知处理完毕。升级只重启助手和配套网关，Codex 任务继续运行。\n\n- 手动安装、单次等待和自动更新使用相同的消息检查。无需逐个扫描对话，也无需关闭 Codex Desktop。\n- 停止监听后再次检查消息。若此时有新消息排队或新通知待发，助手会暂缓安装，保留下载并恢复原先的监听。\n- 正在写入配置、切换绑定或处理上次安装时，先完成该操作。\n\n旧版仍会按旧规则检查。若只因任务正在运行而被拦住，确认队列已空、QQ 消息已处理且设置已保存后，退出 QQ 助手，用本页安装包覆盖原目录一次。无需卸载或重新绑定。\n",
+  "pub_date": "2027-01-02T04:52:21.827563+00:00",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTU2dLZ0U5VnNGcjZHa0dSVjFZSUJteFlJejlRY2ZPeVFaUlBUWUZVUWRGckNxUW5LMHBVU1EzKy92WUxodThVZUpRV3lvb3c0RVF1Smk5S3IzS1FLcXh1T2VEczRPMHdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4ODYyODM2CWZpbGU6Q29kZXggUVEg5Yqp5omLXzEuMS41X3g2NC1zZXR1cC5leGUJdmVyc2lvbjoxLjEuNQp6TEhHTkNxR1dNOHoySFh0eUhGNFlNckNKc09UdlU3NDFCOGdHeFpMMDFUUXgxdjlpZ005OWxPNXViQ0NHUWd1Z3pTem1pTmwvOUxTSDJmQXpiUitBQT09Cg==",
-      "url": "https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.5/CodexQQ-Setup-1.1.5-windows-x64.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTU2dLZ0U5VnNGcjZnSGw2Zzk4cTBsdVVoWkxVaUUyMGpkbkx2eldBZFlKU0EzMU9oMVc0Qys0MkVaOGhnRnBhS1VrdjdCRkVacVlkOFBkTSswbTc5dGcrUDFkUkp6blFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4ODY1NDA0CWZpbGU6Q29kZXggUVEg5Yqp5omLXzEuMS42X3g2NC1zZXR1cC5leGUJdmVyc2lvbjoxLjEuNgpJM2VOOHdIeldsWU92eDZVSXJBQXV1WW9nNzdjS3BjQ3g4VGY2RXFaVXUvVkhveUhubUkxQnA5d1dkWFBxdHVqSFRxbE9zd0pGZE9MWCs3ZExPaTNDZz09Cg==",
+      "url": "https://github.com/IIMovoMII/Codex-QQ/releases/download/app-v1.1.6/CodexQQ-Setup-1.1.6-windows-x64.exe"
     }
   }
 }
