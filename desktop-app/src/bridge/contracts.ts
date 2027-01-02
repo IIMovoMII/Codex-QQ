@@ -64,8 +64,6 @@ export interface UpdateGuard {
   allowed: boolean;
   reason?: string;
   count?: number;
-  uncertain?: number;
-  projects?: string[];
 }
 export interface UpdateStorage {
   retainedBytes: number;

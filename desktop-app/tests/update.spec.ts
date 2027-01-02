@@ -25,7 +25,7 @@ for (const mode of ['idle', 'cancel', 'discard', 'changed', 'clean', 'auto', 'sa
           calls.push(command);
           const ok = (data: unknown) => ({preview: false, operationId: 'mock', status: 'confirmed', data});
           const verified = {status: 'verified', version: '2.0.0', packageId: 'pkg', bytes: 1048576};
-          const blocked = {allowed: false, reason: 'task_active', count: 2, projects: ['Example']};
+          const blocked = {allowed: false, reason: 'task_queued', count: 2};
           if (command === 'patch_preferences') {
             if (mode === 'stale-refresh' || mode === 'disable-in-flight') {
               prefs.automaticUpdates = false;
@@ -115,7 +115,7 @@ for (const mode of ['idle', 'cancel', 'discard', 'changed', 'clean', 'auto', 'sa
       return;
     }
     if (mode === 'stale-refresh') {
-      await expect(page.getByText(/2 个任务正在运行/)).toBeVisible();
+      await expect(page.getByText(/2 条排队消息/)).toBeVisible();
       await page.clock.runFor(16000);
       await expect.poll(commands).toContain('check_connections');
       await toggle.click();
@@ -229,7 +229,7 @@ for (const mode of ['idle', 'cancel', 'discard', 'changed', 'clean', 'auto', 'sa
       await expect(button('取消等待')).toBeVisible();
     }
     if (mode === 'cancel') await button('取消等待').click();
-    else await expect(page.getByText(/2 个任务正在运行（Example）/)).toBeVisible();
+    else await expect(page.getByText(/2 条排队消息/)).toBeVisible();
     if (mode === 'discard') await button('释放下载').click();
     if (mode === 'changed') await button('检查更新').click();
     await page.evaluate(() => { (window as unknown as Record<string, unknown>).idle = true; });

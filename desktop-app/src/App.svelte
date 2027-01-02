@@ -43,7 +43,7 @@
       rebind: { title: '更换 QQ 绑定', body: `当前授权身份为 ${app.snapshot.identity}。验证期间暂停监听。确认后将更换私聊身份并关闭原群聊授权。`, action: '进入绑定核验', icon: 'users' },
       'discard-rebind': { title: '放弃本次换绑？', body: '原机器人和已授权的 QQ 身份保持不变。本次进度将无法继续。', action: '放弃换绑', icon: 'users' },
       'repair-startup': { title: '修复本应用启动项', body: '先核验 Windows 系统视角的启动命令、启用状态和应用路径。不会修改其他程序的启动项。', action: '核验并修复', icon: 'power', command: 'repair_startup' },
-      'wait-update': { title: '仅本次空闲时安装', body: '助手会定期复查，确认空闲后自动重启助手并安装 v' + app.update.version + '。退出助手或重新检查更新会取消等待，长期偏好不变。', action: '开始等待', icon: 'refresh' },
+      'wait-update': { title: '仅本次空闲时安装', body: '助手会定期复查，消息处理完毕后自动重启助手并安装 v' + app.update.version + '。退出助手或重新检查更新会取消等待，长期偏好不变。', action: '开始等待', icon: 'refresh' },
       'clean-update': { title: '清理旧更新文件', body: '只删除核对通过的旧程序备份和安装临时文件。最近回退副本、当前下载、QQ 绑定和通知记录都会保留。', action: '确认清理', icon: 'package' },
       'apply-update': { title: '重启助手并安装更新', body: '更新只替换 Codex QQ 助手及随包网关，不关闭 Codex Desktop。', action: '重启并安装', icon: 'download', command: 'apply_update' },
       'reset-window': { title: '重置窗口布局', body: '窗口位置、尺寸和侧栏状态将恢复默认值。其他偏好不变。', action: '恢复默认布局', icon: 'reset' },
@@ -292,7 +292,7 @@
         <p>{confirmation.body}</p>
         {#if activeOverlay === 'test-message'}<div class="test-message-preview"><span class="muted small">测试正文</span><strong>Codex-QQ 连接测试</strong><small>机器人 AppID · {app.snapshot.appId || '未读取'}　{app.snapshot.sandbox ? '沙箱' : '正式环境'}</small></div>{/if}
         {#if activeOverlay === 'install-hooks'}<div class="hook-confirm-lines"><span><Icon name="check" size={15}/>合并本程序的提醒钩子</span><span><Icon name="check" size={15}/>仅启用 Codex hooks 功能</span><span><Icon name="info" size={15}/>保留其他 Codex 配置</span></div>{/if}
-        {#if activeOverlay === 'apply-update'}<div class="note-banner"><Icon name="info" size={17}/><span>{app.preview ? '浏览器设计预览不会下载或替换文件。' : '安装前会再次检查。若暂时无法安装，你可以选择空闲时再安装。'}</span></div>{/if}
+        {#if activeOverlay === 'apply-update'}<div class="note-banner"><Icon name="info" size={17}/><span>{app.preview ? '浏览器设计预览不会下载或替换文件。' : '安装前会复查排队消息、QQ 回复和通知。正在运行的 Codex 任务不影响升级。'}</span></div>{/if}
       </div>
       {#snippet footer()}<Button variant="secondary" disabled={working} onclick={closeOverlay}>取消</Button><Button variant={activeOverlay === 'stop' || activeOverlay === 'exit' || activeOverlay === 'discard-rebind' ? 'danger' : 'primary'} loading={working} onclick={() => void act()}>{confirmation.action}</Button>{/snippet}
     </Overlay>

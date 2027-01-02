@@ -271,7 +271,7 @@ for (const mode of ['definite failure', 'uncertain result', 'wait for idle'] as 
           if (command === 'app_update' && request?.command === 'apply_update') {
             globals.__installs = Number(globals.__installs) + 1;
             return { preview: false, operationId: request.requestId, ...(globals.__installs === 1
-              ? { status: 'confirmed', data: { update: { status: 'waiting', guard: { allowed: false, reason: 'task_active', count: 1 } } } }
+              ? { status: 'confirmed', data: { update: { status: 'waiting', guard: { allowed: false, reason: 'delivery_pending', count: 1 } } } }
               : { status: 'confirmed', data: { update: { status: 'installing' } } }) };
           }
           throw new Error('unavailable');

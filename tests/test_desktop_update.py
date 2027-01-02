@@ -14,15 +14,7 @@ from package_install import InstallTransaction
 from runtime_io import acquire_file_lock
 
 
-class IsolatedUpdateTest(unittest.TestCase):
-    def setUp(self):
-        process = patch('process_watch.get_codex_desktop_process_status')
-        self.process = process.start()
-        self.addCleanup(process.stop)
-        self.process.return_value.desktop_alive = False
-
-
-class UpdateHandoffTests(IsolatedUpdateTest):
+class UpdateHandoffTests(unittest.TestCase):
     def setUp(self):
         super().setUp()
         temp = tempfile.TemporaryDirectory()
@@ -72,18 +64,14 @@ class UpdateHandoffTests(IsolatedUpdateTest):
         self.assertEqual(self.apply('retry')['data']['update']['status'], 'prepared')
         self.assertTrue(self.bridge.operations.has_unresolved())
 
-    def test_closed_desktop_does_not_skip_notification_created_during_probe(self):
-        self.bridge.app = None
-
-        def probe():
-            pending = self.data / 'outbox/pending'
-            pending.mkdir(parents=True)
-            (pending / 'late.json').write_text('{}')
-            return Mock(desktop_alive=False)
-
-        self.process.side_effect = probe
-        self.assert_wait(self.apply(), 'delivery_pending')
-        self.resume.assert_not_called()
+    def test_running_desktop_does_not_block_a_message_free_handoff(self):
+        with patch('process_watch.get_codex_desktop_process_status') as probe:
+            probe.return_value.desktop_alive = True
+            guard = self.bridge.handle(dict(version=1, requestId='check', command='get_update_guard'))
+            self.assertTrue(guard['data']['guard']['allowed'])
+            self.assertEqual(self.apply()['data']['update']['status'], 'prepared')
+            probe.assert_not_called()
+        self.app.stop.assert_called_once()
 
     def test_busy_before_stop_leaves_listener_running(self):
         (self.data / 'outbox/pending').mkdir(parents=True)
@@ -92,13 +80,15 @@ class UpdateHandoffTests(IsolatedUpdateTest):
         self.app.stop.assert_not_called()
         self.resume.assert_not_called()
 
-    def test_desktop_changes_during_stop(self):
+    def test_message_queued_during_stop_restores_listener(self):
         def stop():
-            self.process.return_value.desktop_alive = None
+            self.bridge.codex_home.mkdir(exist_ok=True, parents=True)
+            (self.bridge.codex_home / '.codex-global-state.json').write_text(
+                '{"queued-follow-ups":{"thread":[{}]}}')
             return True
 
         self.app.stop.side_effect = stop
-        self.assert_wait(self.apply(), 'task_state_unknown')
+        self.assert_wait(self.apply(), 'task_queued')
         self.resume.assert_called_once()
 
     def test_unconfirmed_stop_cannot_prepare_or_start_another_listener(self):
@@ -531,7 +521,7 @@ with patch('process_watch.get_codex_desktop_process_status') as probe:
             journal.arm_update('apply', self.params, publish)
 
 
-class DesktopUpdateTests(IsolatedUpdateTest):
+class DesktopUpdateTests(unittest.TestCase):
     def test_update_receipt_survives_restart_and_requires_matching_committed_install(self):
         with tempfile.TemporaryDirectory() as temporary, patch('package_install.registry_snapshot', return_value={}):
             root = Path(temporary)

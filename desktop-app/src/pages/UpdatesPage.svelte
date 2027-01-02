@@ -17,20 +17,18 @@
     const guard = app.blocker;
     if (!guard) return '';
     const count = guard.count || '';
-    const projects = guard.projects?.length ? '（' + guard.projects.join('、') + '）' : '';
     switch (guard.reason) {
-      case 'task_active': return '有 ' + count + ' 个任务正在运行' + projects + '。' + (guard.uncertain ? '另有 ' + guard.uncertain + ' 个对话状态待确认。' : '');
       case 'task_queued': return 'Codex 还有 ' + count + ' 条排队消息，请等队列处理完毕。';
+      case 'queue_unknown': return '暂时读不到 Codex 的待发送队列，请稍后重试。';
+      case 'reply_pending': return '正在处理 QQ 消息，请等本条回复完成。';
       case 'delivery_unknown': return '无法读取待发通知，请检查助手数据目录的访问权限后再试。';
-      case 'delivery_pending': return '还有 ' + count + ' 条通知待发送，请检查 QQ 连接。';
+      case 'delivery_pending': return '还有 ' + count + ' 条通知待发送，请等投递完成。';
       case 'configuration_pending': return '配置或绑定尚未完成，请先完成设置或恢复。';
       case 'runtime_busy': return '另一个助手实例或 QQ 网关尚未退出，请核对运行状态后再试。';
       case 'runtime_stopping': return '助手正在停止监听，请等监听结束后再试。';
       case 'update_pending': return '上次安装结果尚未确认。请核对助手版本和安装器状态，安装器退出后重新打开助手。';
       case 'operation_pending': return '上次操作的结果尚未确认。请核对配置和绑定，退出并重新打开助手。';
-      case 'task_limit': return '待核对的对话超过 200 个。请等任务和队列处理完毕，正常退出 Codex Desktop 后再试。';
-      case 'task_timeout': return '检查任务超时，请稍后重试。';
-      default: return '暂时无法确认 Codex 是否空闲，请检查连接后再试。';
+      default: return '暂时无法核对助手的更新状态，请稍后重试。';
     }
   });
   const needsReview = $derived(['update_pending', 'operation_pending'].includes(app.blocker?.reason ?? ''));
@@ -90,10 +88,10 @@
           <div>
             {#if reason}<strong>暂未开始安装</strong>　{reason}{/if}
             {#if needsReview}<p>已保留验签包。清理旧文件无法解除等待。</p>
-            {:else if app.waitingFor}<p>正在等待空闲，约每分钟复查一次。仅本次生效，退出助手或重新检查更新会取消等待。</p>
-            {:else if app.preferences.automaticUpdates && app.autoSave === 'idle'}<p>已开启自动更新，助手将在确认空闲后重启安装。</p>
+            {:else if app.waitingFor}<p>等待消息处理完毕，约每分钟复查一次。仅本次生效，退出助手或重新检查更新会取消等待。</p>
+            {:else if app.preferences.automaticUpdates && app.autoSave === 'idle'}<p>已开启自动更新，消息处理完毕后助手会重启安装。</p>
             {:else if reason}<p>已保留验签包。可直接重试，或选择空闲时安装。</p>
-            {:else}{app.preview ? '设计预览不安装更新。' : '安装前会核对任务、排队消息、通知和配置。状态不明时暂停安装。'}{/if}
+            {:else}{app.preview ? '设计预览不安装更新。' : '没有排队消息、待发通知或正在处理的 QQ 消息时即可安装。Codex 任务可以继续运行。'}{/if}
           </div>
         </div>
       {/if}
@@ -144,7 +142,7 @@
       <div class="settings-row"><span class="settings-icon"><Icon name="download" size={17}/></span><div class="settings-copy"><strong>自动下载并在空闲时安装</strong><span>
           {#if app.autoSave === 'saving'}正在保存，暂不自动下载或安装。
           {:else if app.autoSave === 'unconfirmed'}本次自动更新已暂停，请核对偏好后重新设置。
-          {:else}默认关闭。有活动任务、待发通知或状态未知时等待。{/if}
+          {:else}默认关闭。消息处理完后自动安装，Codex 任务可以继续运行。{/if}
         </span></div><Toggle disabled={app.autoSave === 'saving' || status === 'installing'} checked={app.preferences.automaticUpdates} label="自动下载并在空闲时安装" onchange={(v) => app.preference('automaticUpdates', v)}/></div>
     </div>
   </section>

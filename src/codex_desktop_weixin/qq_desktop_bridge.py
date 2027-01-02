@@ -6,6 +6,8 @@ The controller alone resolves trusted QQ metadata, quoted targets and receipts.
 from __future__ import annotations
 
 import json
+import tempfile
+from contextlib import nullcontext
 import os
 import re
 import shutil
@@ -177,9 +179,19 @@ class BridgeServer:
                 continue
             if not isinstance(request, dict):
                 continue
-            for response in self.handle_rpc(request):
-                sys.stdout.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
-                sys.stdout.flush()
+            # A resident ACP process may be idle for hours. Only mark a live
+            # request, through the final reply flush. Windows removes the
+            # temporary file when the handle closes, including on process exit.
+            busy = nullcontext()
+            if request.get("method") == "session/prompt":
+                from runtime_io import default_data_dir
+                state = default_data_dir() / "state"
+                state.mkdir(parents=True, exist_ok=True)
+                busy = tempfile.NamedTemporaryFile(dir=state, prefix="qq-receive-", suffix=".busy")
+            with busy:
+                for response in self.handle_rpc(request):
+                    sys.stdout.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    sys.stdout.flush()
         return 0
 
 
